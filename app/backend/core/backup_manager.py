@@ -237,12 +237,25 @@ class MCBackupManager(BaseUnit):
                         raise RuntimeError(f"save-on command failed with response: {response}")
 
     async def _commit_backup(self, backups: list[Backup], game_ticks: int) -> None:
+        started_at = time.monotonic()
         self.log.info("Creating backup")
         backup = await self._create_world_archive(game_ticks)
-        self.log.info("Created backup %s", backup.path.name)
+        self.log.info(
+            "Created and verified backup %s (%.1f MiB) in %.1f seconds",
+            backup.path.name,
+            backup.path.stat().st_size / (1024 * 1024),
+            time.monotonic() - started_at,
+        )
+        removed = 0
         for stale_backup in self._stale_backups(backups, game_ticks):
             self.log.info("Removing stale backup %s", stale_backup.path.name)
             stale_backup.path.unlink(missing_ok=True)
+            removed += 1
+        self.log.info(
+            "Backup retention cleanup finished: removed %s stale backups; %s backups retained",
+            removed,
+            len(backups) + 1 - removed,
+        )
 
     async def _create_live_backup(self, backups: list[Backup], game_ticks: int) -> None:
         mode = self.properties.backup_when_running
@@ -255,6 +268,7 @@ class MCBackupManager(BaseUnit):
                 raise RuntimeError(f"{command} command failed with response: {response}")
             await self._commit_backup(backups, game_ticks)
             await asyncio.wait_for(client.command("say §2Backup succeeded"), self.RCON_TIMEOUT)
+        self.log.info("Live backup finished; automatic saving restored to its previous state")
 
     async def _reconcile(self, *, offline: bool) -> RestartBackupProperties | None:
         async with self._lock:
@@ -269,6 +283,7 @@ class MCBackupManager(BaseUnit):
                 return None
             if offline:
                 await self._commit_backup(backups, game_ticks)
+                self.log.info("Offline backup finished")
                 self._failure_backoff = self.FAILURE_BACKOFF_INITIAL
                 return None
             mode = self.properties.backup_when_running
