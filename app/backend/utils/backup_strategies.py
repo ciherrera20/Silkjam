@@ -132,3 +132,14 @@ def get_stale_backups[T](
         else:
             break
     return stale_backups
+
+
+def get_fixed_stale_backups[T](backups: Iterable[T], max_backups: int) -> set[T]:
+    """Return the oldest archives that must be removed after a new backup commits.
+
+    The caller supplies the archive set from before creating the replacement, so
+    one retention slot is reserved for the new archive.
+    """
+
+    backups = list(backups)
+    return set(backups[: max(0, len(backups) - max_backups + 1)])

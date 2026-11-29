@@ -1,6 +1,7 @@
 import enum
+from typing import Literal, Self
 
-from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, PrivateAttr
+from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, PrivateAttr, model_validator
 
 
 class SleepProperties(BaseModel):
@@ -19,11 +20,40 @@ class BackupStrategy(enum.StrEnum):
         return self.value
 
 
+class BackupClock(enum.StrEnum):
+    GAMEPLAY = "gameplay"
+    REALTIME = "realtime"
+
+
+class RconFlushBackupProperties(BaseModel):
+    mode: Literal["rcon_flush"] = "rcon_flush"
+    force_flush: bool = False
+
+
+class RestartBackupProperties(BaseModel):
+    mode: Literal["restart"] = "restart"
+    announcement: str = "§eServer will restart for a backup in {remaining}."
+    announce_at: list[PositiveInt] = Field(default_factory=lambda: [300, 60, 30, 5])
+
+    @model_validator(mode="after")
+    def validate_announcement_schedule(self) -> Self:
+        if len(set(self.announce_at)) != len(self.announce_at):
+            raise ValueError("announce_at values must be unique")
+        if self.announce_at != sorted(self.announce_at, reverse=True):
+            raise ValueError("announce_at values must be in descending order")
+        return self
+
+
+type BackupWhenRunning = Literal["disabled"] | RconFlushBackupProperties | RestartBackupProperties
+
+
 class BackupProperties(BaseModel):
     interval: PositiveInt | None
     max_backups: NonNegativeInt
     strategy: BackupStrategy = BackupStrategy.EXPONENTIAL
     enabled: bool
+    clock: BackupClock = BackupClock.GAMEPLAY
+    backup_when_running: BackupWhenRunning = "disabled"
 
 
 class Version(BaseModel):
