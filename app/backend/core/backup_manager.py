@@ -167,8 +167,11 @@ class MCBackupManager(Timer):
                 self.log.warning("Removing partial backup %s", tmp.name)
                 tmp.unlink(missing_ok=True)  # cleanup leftover partials
 
-    async def save_and_backup(self, name: str) -> None:
+    async def save_and_backup(self, name: str) -> bool:
+        """Create a backup and return whether its archive was committed."""
+
         self.log.info("Creating backup %s", name)
+        created = False
         try:
             async with self.autosave_off() as client:
                 await client.command("say Backing up world")
@@ -186,10 +189,12 @@ class MCBackupManager(Timer):
                 except RuntimeError:
                     await client.command("say §4Backup failed")
                 else:
+                    created = True
                     await client.command("say §2Backup succeeded")
                     self.log.info("Created backup %s", name)
         except Exception as err:
             self.log.exception("Exception caught while creating backup: %s", err)
+        return created
 
     def remove_stale_backups(self, backups: list[tuple[int, Path]], total_ticks: int) -> None:
         # Remove stale backups
@@ -227,9 +232,14 @@ class MCBackupManager(Timer):
 
             if self.properties.max_backups > 0:
                 if len(backups) == 0 or (total_ticks - backups[-1][0]) // self.tick_interval > 0:
-                    await self.save_and_backup(
+                    backup_created = await self.save_and_backup(
                         f"world_{datetime.now().strftime(self.DATE_FMT)}_{total_ticks}.tar.gz"
                     )
+                    if backup_created:
+                        # `backups` intentionally excludes the new archive. Retention reserves one
+                        # slot for it, ensuring that existing backups survive until the new archive
+                        # is atomically committed.
+                        self.remove_stale_backups(backups, total_ticks)
                     self.reset()
                 else:
                     self.log.debug("No backup needed")
@@ -241,8 +251,13 @@ class MCBackupManager(Timer):
                 self.log.debug("Backups disabled")
                 self.timeout = None
 
-            # Remove any stale backups
-            self.remove_stale_backups(backups, total_ticks)
+            # If no backup was due, retention can still remove stale archives. When one was due,
+            # retention above runs only after its replacement archive has been committed.
+            if not (
+                self.properties.max_backups > 0
+                and (len(backups) == 0 or (total_ticks - backups[-1][0]) // self.tick_interval > 0)
+            ):
+                self.remove_stale_backups(backups, total_ticks)
 
     def check_nowait(self) -> None:
         self.log.debug("Backup check requested immediately, setting remaining time to 0")
