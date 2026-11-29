@@ -1,15 +1,38 @@
 import logging
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from pathlib import Path
 
 import pytest
-from backend.models import BackupProperties, RestartBackupProperties
+from backend.core.backup_manager import Backup, MCBackupManager
+from backend.models import BackupClock, BackupProperties, RestartBackupProperties
 from backend.utils.backup_strategies import (
     format_backups,
     get_fixed_stale_backups,
     get_stale_backups,
 )
+from mctools import AsyncRCONClient
 
 logger = logging.getLogger(__name__)
+
+
+def unused_rcon_client_factory() -> AbstractAsyncContextManager[AsyncRCONClient]:
+    raise AssertionError("RCON should not be used by this test")
+
+
+async def unused_restart(_: RestartBackupProperties) -> None:
+    raise AssertionError("Restart should not be used by this test")
+
+
+def make_backup_manager(root: Path, properties: BackupProperties) -> MCBackupManager:
+    return MCBackupManager(
+        "test",
+        root,
+        properties,
+        unused_rcon_client_factory,
+        lambda: False,
+        unused_restart,
+    )
 
 
 def update_backups(
@@ -40,6 +63,44 @@ def test_restart_announcement_schedule_requires_descending_unique_values() -> No
         RestartBackupProperties(announce_at=[30, 60])
     with pytest.raises(ValueError, match="unique"):
         RestartBackupProperties(announce_at=[30, 30])
+
+
+def test_missing_backup_is_due_without_an_interval(tmp_path: Path) -> None:
+    backup_manager = make_backup_manager(
+        tmp_path,
+        BackupProperties(interval=None, max_backups=1, enabled=True),
+    )
+
+    assert backup_manager.backup_due([], game_ticks=0)
+
+
+def test_gameplay_clock_uses_world_ticks(tmp_path: Path) -> None:
+    backup_manager = make_backup_manager(
+        tmp_path,
+        BackupProperties(interval=1, max_backups=1, enabled=True),
+    )
+    backup = Backup(tmp_path / "world_1_100.tar.gz", created_at_ns=1, game_ticks=100)
+
+    assert not backup_manager.backup_due([backup], game_ticks=1299)
+    assert backup_manager.backup_due([backup], game_ticks=1300)
+
+
+def test_realtime_clock_uses_archive_creation_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_manager = make_backup_manager(
+        tmp_path,
+        BackupProperties(
+            interval=1,
+            max_backups=1,
+            enabled=True,
+            clock=BackupClock.REALTIME,
+        ),
+    )
+    backup = Backup(tmp_path / "world_1_100.tar.gz", created_at_ns=1, game_ticks=100)
+    monkeypatch.setattr("backend.core.backup_manager.time.time_ns", lambda: 60_000_000_001)
+
+    assert backup_manager.backup_due([backup], game_ticks=100)
 
 
 if __name__ == "__main__":
