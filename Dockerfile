@@ -31,8 +31,11 @@ RUN groupadd --gid 1000 silkjam \
     && useradd --uid 1000 --gid 1000 --create-home silkjam
 
 # Java configuration
-ENV JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64
-ENV PATH="$JAVA_HOME/bin:$PATH"
+RUN JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")" \
+    && ln -s "$JAVA_HOME" /opt/java-home
+
+ENV JAVA_HOME=/opt/java-home
+ENV PATH="${JAVA_HOME}/bin:${PATH}"
 
 # Install uv
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
