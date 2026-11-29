@@ -20,6 +20,7 @@ from backend.models import (
 from backend.supervisor import BaseUnit
 from backend.utils.backup_strategies import get_fixed_stale_backups, get_stale_backups
 from backend.utils.logger_adapters import PrefixLoggerAdapter
+from backend.utils.persistence import atomic_output
 
 logger = logging.getLogger(__name__)
 
@@ -166,9 +167,8 @@ class MCBackupManager(BaseUnit):
         name = f"world_{created_at_ns}_{game_ticks}.tar.gz"
         backup = self.backup_root / name
         tmp = self.backup_root / f"{name}.part"
-        try:
+        with atomic_output(tmp.open("w+b"), backup):
             for attempt in range(1, self.TAR_RETRIES + 1):
-                tmp.unlink(missing_ok=True)
                 returncode, _, stderr = await self._run_process(
                     "tar",
                     "-czf",
@@ -191,7 +191,6 @@ class MCBackupManager(BaseUnit):
                         stderr=asyncio.subprocess.PIPE,
                     )
                     if verify_code == 0:
-                        tmp.replace(backup)
                         return Backup(backup, created_at_ns, game_ticks)
                     raise RuntimeError(
                         f"Could not validate backup {name}: "
@@ -213,10 +212,6 @@ class MCBackupManager(BaseUnit):
                     f"Creating backup {name} failed with return code {returncode}: {stderr_text}"
                 )
             raise RuntimeError(f"Creating backup {name} exhausted all retries")
-        finally:
-            if tmp.exists():
-                self.log.warning("Removing partial backup %s", tmp.name)
-                tmp.unlink(missing_ok=True)
 
     @asynccontextmanager
     async def _autosave_off(self) -> AsyncGenerator[AsyncRCONClient]:
