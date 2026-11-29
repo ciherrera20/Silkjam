@@ -13,13 +13,31 @@ from mctools import AsyncPINGClient, AsyncRCONClient
 from backend.core.backup_manager import MCBackupManager
 from backend.core.ports import PortProtocol
 from backend.core.status_checker import MCStatusChecker
-from backend.models import ServerListing, ServerProperties, Version, VoiceChatServerProperties
+from backend.models import (
+    RestartBackupProperties,
+    ServerListing,
+    ServerProperties,
+    Version,
+    VoiceChatServerProperties,
+)
 from backend.supervisor import Supervisor, Timer
 from backend.utils.logger_adapters import PrefixLoggerAdapter
 
 logger = logging.getLogger(__name__)
 
 type PortCMFactory = Callable[[PortProtocol], AbstractContextManager[int]]
+
+
+def format_duration(seconds: int) -> str:
+    """Return a short English duration for player-facing restart messages."""
+
+    minutes, seconds = divmod(seconds, 60)
+    parts: list[str] = []
+    if minutes:
+        parts.append(f"{minutes} minute{'s' if minutes != 1 else ''}")
+    if seconds or not parts:
+        parts.append(f"{seconds} second{'s' if seconds != 1 else ''}")
+    return " ".join(parts)
 
 
 class MCBackend(Supervisor):
@@ -73,14 +91,14 @@ class MCBackend(Supervisor):
         self.status_checker.on_server_list_ping(self.update_stats)
         self.add_unit(self.status_checker, restart=False, stopped=True)
 
-        # Create backup manager to create backups
-        self.backup_manager: MCBackupManager = MCBackupManager(
+        self.backup_manager = MCBackupManager(
             self.name,
             self.root,
             self.listing.backup_properties,
             self.arcon_client_factory,
+            self.backup_process_active,
+            self.restart_for_backup,
         )
-        self.add_unit(self.backup_manager, restart=True, stopped=True)
 
         self._online_players = 0  # Keep track of number of players connected to server
         self._online_player_change: asyncio.Event = asyncio.Event()
@@ -136,6 +154,9 @@ class MCBackend(Supervisor):
     def on_listing_change(self, cb: Callable[[], None] | None) -> None:
         self.listing_change_cb = cb
 
+    def backup_process_active(self) -> bool:
+        return self.mcproc_starting() or self.mcproc_running() or self.mcproc_stopping()
+
     def update_stats(self, stats: dict[str, Any]) -> None:
         self.online_players = stats["players"]["online"]
         version = Version(**stats["version"])
@@ -149,6 +170,8 @@ class MCBackend(Supervisor):
 
     async def _start(self) -> None:
         await super()._start()
+
+        await self.backup_manager.check_now(offline=True)
 
         # Open and read icon if it exists
         icon_path = self.root / "world" / "icon.png"
@@ -229,10 +252,9 @@ class MCBackend(Supervisor):
             for task in pending:
                 task.cancel()
 
-        # Start both units
+        # Start process-bound units
         self.start_unit_nowait(self.sleep_timer)
         self.start_unit_nowait(self.status_checker)
-        self.start_unit_nowait(self.backup_manager)
 
     async def _stop(self, *args: Any) -> None:
         # Stop running units
@@ -253,6 +275,7 @@ class MCBackend(Supervisor):
         try:
             self.log.info("Closing minecraft server process")
             shutdown = self.server_proc.returncode is not None
+            graceful_shutdown = False
             if shutdown:
                 self.log.debug("Minecraft server process has already exited")
 
@@ -272,6 +295,7 @@ class MCBackend(Supervisor):
                     )
                 else:
                     shutdown = True
+                    graceful_shutdown = True
                     self.log.debug("Minecraft server process exited after stop command")
 
             if not shutdown:
@@ -327,6 +351,9 @@ class MCBackend(Supervisor):
             self.log.warning(
                 "Minecraft server exited with nonzero exit code: %s", self.server_proc.returncode
             )
+
+        if graceful_shutdown and self.server_proc.returncode == 0:
+            await self.backup_manager.check_now(offline=True)
 
         await asyncio.gather(log_stdout_task, log_stderr_task)
 
@@ -426,6 +453,33 @@ class MCBackend(Supervisor):
         async with AsyncRCONClient("0.0.0.0", self.properties.rcon_port) as client:
             await client.login(self.properties.rcon_password)
             yield client
+
+    async def restart_for_backup(self, properties: RestartBackupProperties) -> None:
+        """Announce a scheduled backup restart, stop, archive, then restart."""
+
+        delay = properties.announce_at[0] if properties.announce_at else 0
+        deadline = asyncio.get_running_loop().time() + delay
+        for seconds in properties.announce_at:
+            await asyncio.sleep(max(0, deadline - seconds - asyncio.get_running_loop().time()))
+            try:
+                async with self.arcon_client_factory() as client:
+                    await asyncio.wait_for(
+                        client.command(
+                            "say "
+                            + properties.announcement.format(
+                                remaining=format_duration(seconds),
+                                minutes=seconds // 60,
+                                seconds=seconds,
+                            )
+                        ),
+                        MCBackupManager.RCON_TIMEOUT,
+                    )
+            except Exception as err:
+                self.log.warning("Could not announce backup restart: %s", err)
+        await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
+        self.log.info("Restarting server to create an offline backup")
+        await self.mcproc_done_stopping()
+        self.start_mcproc()
 
     async def supervise(self) -> None:
         while True:

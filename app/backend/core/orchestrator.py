@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.core.backend import MCBackend
+from backend.core.backup_manager import MCBackupManager
 from backend.core.ports import PortProtocol
 from backend.core.proxy import MCProxy
 from backend.models import UNKNOWN_VERSION, Config
@@ -36,6 +37,7 @@ class MCOrchestrator(Supervisor):
 
         self.proxies: dict[str, MCProxy] = {}  # Proxy name -> MCProxy object
         self.backends: dict[str, MCBackend] = {}  # Server name -> MCBackend object
+        self.backup_managers: dict[str, MCBackupManager] = {}
 
         # Create server port range and keep track of allocated ports by protocol.
         self.server_port_range = tuple(int(p) for p in SERVER_PORTS.split(":"))
@@ -188,12 +190,14 @@ class MCOrchestrator(Supervisor):
                     )
                     backend.on_listing_change(self.update_config)
                     self.backends[backend_name] = backend
+                    self.backup_managers[backend_name] = backend.backup_manager
                     self.add_unit(
                         backend,
                         restart=False,
                         stopped=server_listing.sleep_properties.timeout is not None
                         and server_listing.version != UNKNOWN_VERSION,
                     )
+                    self.add_unit(backend.backup_manager)
 
         # Cleanup any servers in the listing that no longer exist
         removed_backend_names = set()
@@ -202,6 +206,8 @@ class MCOrchestrator(Supervisor):
                 self.remove_unit_nowait(backend)
                 removed_backend_names.add(backend_name)
         for backend_name in removed_backend_names:
+            backup_manager = self.backup_managers.pop(backend_name)
+            self.remove_unit_nowait(backup_manager)
             del self.backends[backend_name]
 
     async def run(self) -> None:

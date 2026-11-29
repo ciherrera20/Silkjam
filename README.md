@@ -49,9 +49,14 @@ to `false` for deployments where TCP and UDP legitimately use different client
 IPs.
 
 Server entries control the Minecraft version, sleep behavior, backup behavior,
-and per-backend `jvm_flags` (default: `-Xmx2G`). When a voice-enabled backend is
-routed through exactly one voice-enabled proxy, Silkjam writes that public
-`DOMAIN:voice_port` value to the backend's `voice_host` property automatically.
+and per-backend `jvm_flags` (default: `-Xmx2G`). Backups retain world archives
+using the selected strategy and run safely while the server is offline. The
+optional `backup_when_running` setting can defer a due backup, take a
+best-effort RCON-coordinated archive, or restart the server to archive it
+offline. `clock` selects whether the interval uses world gameplay time or real
+time. When a voice-enabled backend is routed through exactly one voice-enabled
+proxy, Silkjam writes that public `DOMAIN:voice_port` value to the backend's
+`voice_host` property automatically.
 
 For example:
 
@@ -74,7 +79,9 @@ For example:
         "interval": 60,
         "max_backups": 5,
         "strategy": "exponential",
-        "enabled": true
+        "enabled": true,
+        "clock": "gameplay",
+        "backup_when_running": "disabled"
       },
       "jvm_flags": ["-Xmx2G"],
       "enabled": true

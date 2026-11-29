@@ -1,32 +1,51 @@
 import asyncio
 import logging
 import re
-from collections.abc import AsyncGenerator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from datetime import datetime
+import time
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import nbtlib
 from mctools import AsyncRCONClient
 
-from backend.models import BackupProperties
-from backend.supervisor import Timer
-from backend.utils.backup_strategies import get_stale_backups
+from backend.models import (
+    BackupClock,
+    BackupProperties,
+    BackupStrategy,
+    RconFlushBackupProperties,
+    RestartBackupProperties,
+)
+from backend.supervisor import BaseUnit
+from backend.utils.backup_strategies import get_fixed_stale_backups, get_stale_backups
 from backend.utils.logger_adapters import PrefixLoggerAdapter
 
 logger = logging.getLogger(__name__)
 
 type AsyncRCONClientFactory = Callable[[], AbstractAsyncContextManager[AsyncRCONClient]]
+type IsServerRunning = Callable[[], bool]
+type RestartForBackup = Callable[[RestartBackupProperties], Awaitable[None]]
 
 
-class MCBackupManager(Timer):
-    DATE_FMT = "%Y-%m-%d_%H:%M:%S"
-    BACKUP_REGEX = re.compile(r".*?(\d+)\.tar\.gz")
-    PARTIAL_BACKUP_REGEX = re.compile(rf"{BACKUP_REGEX.pattern}\.part")
-    TICKS_PER_SECOND = 20
-    TICKS_PER_MINUTE = TICKS_PER_SECOND * 60
-    MIN_INTERVAL = 60
+@dataclass(frozen=True)
+class Backup:
+    path: Path
+    created_at_ns: int
+    game_ticks: int
+
+
+class MCBackupManager(BaseUnit):
+    """Coordinate safe offline and best-effort live backups for one backend."""
+
+    BACKUP_REGEX = re.compile(r"world_(?P<created_at>\d+)_(?P<game_ticks>\d+)\.tar\.gz")
+    CHECK_INTERVAL = 60
+    FAILURE_BACKOFF_INITIAL = 60
+    FAILURE_BACKOFF_MAX = 3600
+    RCON_TIMEOUT = 30
+    TAR_TIMEOUT = 900
+    TAR_RETRIES = 3
+    TAR_RETRY_INTERVAL = 5
 
     def __init__(
         self,
@@ -34,234 +53,258 @@ class MCBackupManager(Timer):
         root: Path,
         properties: BackupProperties,
         arcon_client_factory: AsyncRCONClientFactory,
+        server_running: IsServerRunning,
+        restart_for_backup: RestartForBackup,
     ):
+        super().__init__()
         self.server_name = server_name
         self.root = root
         self.backup_root = root / "backups"
-        self.backup_root.mkdir(parents=True, exist_ok=True)
         self.properties = properties
         self.arcon_client_factory = arcon_client_factory
+        self.server_running = server_running
+        self.restart_for_backup = restart_for_backup
         self.log = PrefixLoggerAdapter(logger, {"server": server_name})
-        # Backup manager is only created if interval is not None
-        assert self.properties.interval is not None
-        super().__init__(max(self.MIN_INTERVAL, self.properties.interval * 60))
 
-    @property
-    def tick_interval(self) -> int:
-        # Backup manager is only created if interval is not None
-        assert self.properties.interval is not None
-        return self.properties.interval * self.TICKS_PER_MINUTE
+        self._lock = asyncio.Lock()
+        self._restart_requested = False
+        self._next_attempt = 0.0
+        self._failure_backoff = self.FAILURE_BACKOFF_INITIAL
 
     async def _start(self) -> None:
-        await super()._start()
-        self.check_nowait()  # Schedule status check immediately
+        self.backup_root.mkdir(parents=True, exist_ok=True)
 
-    async def _stop(self, *args: Any) -> None:
-        await super()._stop(*args)
+    async def _stop(self, *args: object) -> None:
+        return None
 
-    def load_play_time(self) -> int:
-        # Read play time from level.dat
-        nbtfile = nbtlib.load(self.root / "world" / "level.dat")
+    def load_world_ticks(self) -> int | None:
+        level_path = self.root / "world" / "level.dat"
+        if not level_path.is_file():
+            return None
+        nbtfile = nbtlib.load(level_path)
         return int(nbtfile["Data"]["Time"])
 
-    def load_backups_list(self) -> list[tuple[int, Path]]:
-        # Grab current backups from backup directory
-        backups = []
+    def load_backups(self) -> list[Backup]:
+        backups: list[Backup] = []
         self.backup_root.mkdir(parents=True, exist_ok=True)
-        for p in self.backup_root.iterdir():
-            if p.is_file():
-                if m := self.BACKUP_REGEX.fullmatch(p.name):
-                    ts = int(m.group(1))
-                    backups.append((ts, p))
-                elif m := self.PARTIAL_BACKUP_REGEX.fullmatch(p.name):
-                    self.log.warning("Removing partial backup %s", p.name)
-                    p.unlink(missing_ok=True)
-        backups.sort()
+        for path in self.backup_root.iterdir():
+            if not path.is_file():
+                continue
+            if path.name.endswith(".part"):
+                self.log.warning("Removing partial backup %s", path.name)
+                path.unlink(missing_ok=True)
+                continue
+            if match := self.BACKUP_REGEX.fullmatch(path.name):
+                backups.append(
+                    Backup(
+                        path,
+                        int(match.group("created_at")),
+                        int(match.group("game_ticks")),
+                    )
+                )
         return backups
 
-    @asynccontextmanager
-    async def autosave_off(
-        self, client: AsyncRCONClient | None = None
-    ) -> AsyncGenerator[AsyncRCONClient]:
-        if client is None:
-            # Create client if it was not provided and close it when done
-            async with self.arcon_client_factory() as client:
-                async with self.autosave_off(client) as client:
-                    yield client
-        else:
-            # Check if auto save is on and turn it off if it is
-            response = await client.command("save-off")
-            if "Automatic saving is now disabled" in response:
-                prev_autosave_on = True
-            elif "Saving is already turned off" in response:
-                prev_autosave_on = False
-            else:
-                raise RuntimeError(
-                    "save-off command failed with the following response: %s", response
-                )
+    def _clock_value(self, backup: Backup) -> int:
+        if self.properties.clock is BackupClock.GAMEPLAY:
+            return backup.game_ticks
+        return backup.created_at_ns
 
-            # Do stuff with auto save off
-            yield client
+    def _interval(self) -> int | None:
+        if self.properties.interval is None:
+            return None
+        if self.properties.clock is BackupClock.GAMEPLAY:
+            return self.properties.interval * 20 * 60
+        return self.properties.interval * 60 * 1_000_000_000
 
-            # Turn auto save back on if it was on
-            if prev_autosave_on:
-                await client.command("save-on")
+    def backup_due(self, backups: list[Backup], game_ticks: int) -> bool:
+        if not self.properties.enabled or self.properties.max_backups == 0:
+            return False
+        if not backups:
+            return True
+        interval = self._interval()
+        if interval is None:
+            return False
+        current = game_ticks if self.properties.clock is BackupClock.GAMEPLAY else time.time_ns()
+        return current - max(self._clock_value(backup) for backup in backups) >= interval
 
-    async def create_world_archive(
-        self,
-        name: str,
-        retry_interval: int = 5,
-        max_retries: int = 3,
-    ) -> None:
-        backup: Path = self.backup_root / name
-        tmp: Path = self.backup_root / (name + ".part")
-        tmp.touch(exist_ok=True)
+    def _stale_backups(self, backups: list[Backup], game_ticks: int) -> set[Backup]:
+        if self.properties.strategy is BackupStrategy.FIXED:
+            return get_fixed_stale_backups(backups, self.properties.max_backups)
+        current = game_ticks if self.properties.clock is BackupClock.GAMEPLAY else time.time_ns()
+        interval = self._interval()
+        if interval is None:
+            return get_fixed_stale_backups(backups, self.properties.max_backups)
+        return get_stale_backups(
+            backups,
+            current,
+            self.properties.max_backups,
+            interval,
+            key=self._clock_value,
+        )
 
+    async def _run_process(
+        self, *args: str | Path, timeout: int, stdout: int, stderr: int
+    ) -> tuple[int, bytes, bytes]:
+        process = await asyncio.create_subprocess_exec(*args, stdout=stdout, stderr=stderr)
         try:
-            for _ in range(max_retries):
-                proc = await asyncio.create_subprocess_exec(
+            stdout_b, stderr_b = await asyncio.wait_for(process.communicate(), timeout)
+        except BaseException:
+            if process.returncode is None:
+                process.terminate()
+                with suppress(ProcessLookupError, TimeoutError):
+                    await asyncio.wait_for(process.wait(), 10)
+                if process.returncode is None:
+                    process.kill()
+                    with suppress(ProcessLookupError):
+                        await process.wait()
+            raise
+        assert process.returncode is not None
+        return process.returncode, stdout_b or b"", stderr_b or b""
+
+    async def _create_world_archive(self, game_ticks: int) -> Backup:
+        created_at_ns = time.time_ns()
+        name = f"world_{created_at_ns}_{game_ticks}.tar.gz"
+        backup = self.backup_root / name
+        tmp = self.backup_root / f"{name}.part"
+        try:
+            for attempt in range(1, self.TAR_RETRIES + 1):
+                tmp.unlink(missing_ok=True)
+                returncode, _, stderr = await self._run_process(
                     "tar",
                     "-czf",
                     tmp,
                     "-C",
                     self.root / "world",
                     ".",
+                    timeout=self.TAR_TIMEOUT,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                stdout_b, stderr_b = await proc.communicate()
-                stdout = stdout_b.decode("utf-8")
-                stderr = stderr_b.decode("utf-8")
-                self.log.debug(
-                    "tar process returncode=%s, stdout=%s, stderr=%s",
-                    proc.returncode,
-                    stdout,
-                    stderr,
+                stderr_text = stderr.decode("utf-8", errors="replace").strip()
+                if returncode == 0:
+                    verify_code, _, verify_stderr = await self._run_process(
+                        "tar",
+                        "-tzf",
+                        tmp,
+                        timeout=self.TAR_TIMEOUT,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    if verify_code == 0:
+                        tmp.replace(backup)
+                        return Backup(backup, created_at_ns, game_ticks)
+                    raise RuntimeError(
+                        f"Could not validate backup {name}: "
+                        f"{verify_stderr.decode('utf-8', errors='replace').strip()}"
+                    )
+                changed_while_reading = returncode == 1 and "file changed as we read it" in (
+                    stderr_text.lower()
                 )
-
-                # Check for errors
-                if proc.returncode != 0:
-                    # Fatal error ocurred
-                    raise RuntimeError(
-                        f"Creating backup {name} failed with return code {proc.returncode}: "
-                        f"{stderr}"
-                    )
-                elif len(stderr) > 0:
-                    # Non fatal error ocurred
+                if changed_while_reading and attempt < self.TAR_RETRIES:
                     self.log.warning(
-                        "Retrying backup %s: stdout=%s, stderr=%s", name, stdout, stderr
+                        "Backup %s changed while archiving; retrying (%s/%s)",
+                        name,
+                        attempt,
+                        self.TAR_RETRIES,
                     )
-                    await asyncio.sleep(retry_interval)
-                else:
-                    # Backup succeeded
-                    tmp.rename(backup)  # atomic "commit"
-                    return
-
-            # Loop finished, meaning all retries failed
-            raise RuntimeError(
-                f"Creating backup {name} failed: exceeded the maximum number "
-                f"of backup retries ({max_retries})"
-            )
+                    await asyncio.sleep(self.TAR_RETRY_INTERVAL)
+                    continue
+                raise RuntimeError(
+                    f"Creating backup {name} failed with return code {returncode}: {stderr_text}"
+                )
+            raise RuntimeError(f"Creating backup {name} exhausted all retries")
         finally:
-            if tmp.is_file():
+            if tmp.exists():
                 self.log.warning("Removing partial backup %s", tmp.name)
-                tmp.unlink(missing_ok=True)  # cleanup leftover partials
+                tmp.unlink(missing_ok=True)
 
-    async def save_and_backup(self, name: str) -> bool:
-        """Create a backup and return whether its archive was committed."""
+    @asynccontextmanager
+    async def _autosave_off(self) -> AsyncGenerator[AsyncRCONClient]:
+        async with self.arcon_client_factory() as client:
+            response = await asyncio.wait_for(client.command("save-off"), self.RCON_TIMEOUT)
+            if "Automatic saving is now disabled" in response:
+                restore_autosave = True
+            elif "Saving is already turned off" in response:
+                restore_autosave = False
+            else:
+                raise RuntimeError(f"save-off command failed with response: {response}")
+            try:
+                yield client
+            finally:
+                if restore_autosave:
+                    response = await asyncio.wait_for(client.command("save-on"), self.RCON_TIMEOUT)
+                    if "Automatic saving is now enabled" not in response:
+                        raise RuntimeError(f"save-on command failed with response: {response}")
 
-        self.log.info("Creating backup %s", name)
-        created = False
+    async def _commit_backup(self, backups: list[Backup], game_ticks: int) -> None:
+        self.log.info("Creating backup")
+        backup = await self._create_world_archive(game_ticks)
+        self.log.info("Created backup %s", backup.path.name)
+        for stale_backup in self._stale_backups(backups, game_ticks):
+            self.log.info("Removing stale backup %s", stale_backup.path.name)
+            stale_backup.path.unlink(missing_ok=True)
+
+    async def _create_live_backup(self, backups: list[Backup], game_ticks: int) -> None:
+        mode = self.properties.backup_when_running
+        assert isinstance(mode, RconFlushBackupProperties)
+        async with self._autosave_off() as client:
+            await asyncio.wait_for(client.command("say Backing up world"), self.RCON_TIMEOUT)
+            command = "save-all flush" if mode.force_flush else "save-all"
+            response = await asyncio.wait_for(client.command(command), self.RCON_TIMEOUT)
+            if "Saved the game" not in response:
+                raise RuntimeError(f"{command} command failed with response: {response}")
+            await self._commit_backup(backups, game_ticks)
+            await asyncio.wait_for(client.command("say §2Backup succeeded"), self.RCON_TIMEOUT)
+
+    async def _reconcile(self, *, offline: bool) -> RestartBackupProperties | None:
+        async with self._lock:
+            if time.monotonic() < self._next_attempt:
+                return None
+            game_ticks = self.load_world_ticks()
+            if game_ticks is None:
+                self.log.debug("Skipping backup check because world data does not exist yet")
+                return None
+            backups = self.load_backups()
+            if not self.backup_due(backups, game_ticks):
+                return None
+            if offline:
+                await self._commit_backup(backups, game_ticks)
+                self._failure_backoff = self.FAILURE_BACKOFF_INITIAL
+                return None
+            mode = self.properties.backup_when_running
+            if mode == "disabled":
+                self.log.debug("Backup is due but deferred until the server is offline")
+                return None
+            if isinstance(mode, RconFlushBackupProperties):
+                await self._create_live_backup(backups, game_ticks)
+                self._failure_backoff = self.FAILURE_BACKOFF_INITIAL
+                return None
+            if self._restart_requested:
+                return None
+            self._restart_requested = True
+            return mode
+
+    async def check_now(self, *, offline: bool | None = None) -> None:
+        """Reconcile backups, optionally requiring an offline world."""
+
+        if offline is None:
+            offline = not self.server_running()
         try:
-            async with self.autosave_off() as client:
-                await client.command("say Backing up world")
-
-                # Save all chunks to disk
-                response = await client.command("save-all")
-                if "Saved the game" not in response:
-                    raise RuntimeError(
-                        "save-all command failed with the following response: %s", response
-                    )
-
-                # Try creating backup
+            restart_properties = await self._reconcile(offline=offline)
+            if restart_properties is not None:
                 try:
-                    await self.create_world_archive(name)
-                except RuntimeError:
-                    await client.command("say §4Backup failed")
-                else:
-                    created = True
-                    await client.command("say §2Backup succeeded")
-                    self.log.info("Created backup %s", name)
+                    await self.restart_for_backup(restart_properties)
+                finally:
+                    self._restart_requested = False
         except Exception as err:
-            self.log.exception("Exception caught while creating backup: %s", err)
-        return created
-
-    def remove_stale_backups(self, backups: list[tuple[int, Path]], total_ticks: int) -> None:
-        # Remove stale backups
-        stale_backups = get_stale_backups(
-            backups,
-            total_ticks,
-            self.properties.max_backups,
-            self.tick_interval,
-            key=lambda backup: backup[0],
-        )
-        for _, p in stale_backups:
-            self.log.info("Removing stale backup %s", p.name)
-            p.unlink(missing_ok=True)
+            self.log.exception("Backup check failed: %s", err)
+            self._next_attempt = time.monotonic() + self._failure_backoff
+            self._failure_backoff = min(self._failure_backoff * 2, self.FAILURE_BACKOFF_MAX)
 
     async def run(self) -> None:
         while True:
-            # Sleep until next backup check
-            self.log.debug("Next backup check scheduled in %ss", self.remaining)
-            await super().run()
-
-            self.log.debug("Checking if backup is needed")
-            backups = self.load_backups_list()
-
-            # Read world time
-            total_ticks = self.load_play_time()
-            self.log.debug("Total ticks is %s", total_ticks)
-            if len(backups) == 0:
-                self.log.debug("No backups found")
-            else:
-                self.log.debug(
-                    "Ticks since last backup is %s, tick_interval is %s",
-                    total_ticks - backups[-1][0],
-                    self.tick_interval,
-                )
-
-            if self.properties.max_backups > 0:
-                if len(backups) == 0 or (total_ticks - backups[-1][0]) // self.tick_interval > 0:
-                    backup_created = await self.save_and_backup(
-                        f"world_{datetime.now().strftime(self.DATE_FMT)}_{total_ticks}.tar.gz"
-                    )
-                    if backup_created:
-                        # `backups` intentionally excludes the new archive. Retention reserves one
-                        # slot for it, ensuring that existing backups survive until the new archive
-                        # is atomically committed.
-                        self.remove_stale_backups(backups, total_ticks)
-                    self.reset()
-                else:
-                    self.log.debug("No backup needed")
-                    self.remaining = max(
-                        self.MIN_INTERVAL,
-                        (self.tick_interval - (total_ticks - backups[-1][0])) // 20,
-                    )  # Calculate time until next backup
-            else:
-                self.log.debug("Backups disabled")
-                self.timeout = None
-
-            # If no backup was due, retention can still remove stale archives. When one was due,
-            # retention above runs only after its replacement archive has been committed.
-            if not (
-                self.properties.max_backups > 0
-                and (len(backups) == 0 or (total_ticks - backups[-1][0]) // self.tick_interval > 0)
-            ):
-                self.remove_stale_backups(backups, total_ticks)
-
-    def check_nowait(self) -> None:
-        self.log.debug("Backup check requested immediately, setting remaining time to 0")
-        self.remaining = 0
+            await self.check_now()
+            await asyncio.sleep(self.CHECK_INTERVAL)
 
     def __repr__(self) -> str:
-        return "MCBackupManager"
+        return f"MCBackupManager('{self.server_name}')"
