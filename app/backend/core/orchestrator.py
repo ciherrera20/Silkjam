@@ -51,7 +51,6 @@ class MCOrchestrator(Supervisor):
 
         # Open and read config file
         self.config = Config.load(self.root / "config.json")
-        self.config.dump(self.root / "config.json")
         logger.info("Loaded configuration from %s", self.root / "config.json")
         self._config_changed.set()
 
@@ -188,14 +187,13 @@ class MCOrchestrator(Supervisor):
                         self,
                         self.get_voice_host(backend_name),
                     )
-                    backend.on_listing_change(self.update_config)
                     self.backends[backend_name] = backend
                     self.backup_managers[backend_name] = backend.backup_manager
                     self.add_unit(
                         backend,
                         restart=False,
                         stopped=server_listing.sleep_properties.timeout is not None
-                        and server_listing.version != UNKNOWN_VERSION,
+                        and backend.version != UNKNOWN_VERSION,
                     )
                     self.add_unit(backend.backup_manager)
 

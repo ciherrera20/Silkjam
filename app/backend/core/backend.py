@@ -20,6 +20,7 @@ from backend.models import (
     Version,
     VoiceChatServerProperties,
 )
+from backend.models.server_state import ServerState
 from backend.supervisor import Supervisor, Timer
 from backend.utils.logger_adapters import PrefixLoggerAdapter
 
@@ -66,6 +67,7 @@ class MCBackend(Supervisor):
         self.root: Path = root
         self.port_factory: PortCMFactory = port_factory
         self.listing: ServerListing = listing
+        self.state = ServerState.load(self.root)
         self.supervisor: Supervisor = supervisor
         self.voice_host: str | None = voice_host
         self.stop_timeout: int = stop_timeout
@@ -104,11 +106,9 @@ class MCBackend(Supervisor):
         self._online_player_change: asyncio.Event = asyncio.Event()
         self._online_player_change.set()
 
-        self.listing_change_cb: Callable[[], None] | None = None
-
     @property
     def version(self) -> Version:
-        return self.listing.version
+        return self.state.version
 
     @property
     def server_port(self) -> int | None:
@@ -151,22 +151,18 @@ class MCBackend(Supervisor):
     def waking_kick_msg(self) -> str:
         return self.listing.sleep_properties.waking_kick_msg
 
-    def on_listing_change(self, cb: Callable[[], None] | None) -> None:
-        self.listing_change_cb = cb
-
     def backup_process_active(self) -> bool:
         return self.mcproc_starting() or self.mcproc_running() or self.mcproc_stopping()
 
     def update_stats(self, stats: dict[str, Any]) -> None:
         self.online_players = stats["players"]["online"]
         version = Version(**stats["version"])
-        if self.listing.version != version:
+        if self.state.version != version:
             self.log.info(
                 "Detected Minecraft version %s (protocol %s)", version.name, version.protocol
             )
-            self.listing.version = version
-            if self.listing_change_cb is not None:
-                self.listing_change_cb()
+            self.state.version = version
+            self.state.save(self.root)
 
     async def _start(self) -> None:
         await super()._start()

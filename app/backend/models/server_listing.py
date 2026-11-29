@@ -65,7 +65,6 @@ UNKNOWN_VERSION = Version(name="unknown", protocol=0)
 
 
 class ServerListing(BaseModel):
-    version: Version = UNKNOWN_VERSION
     sleep_properties: SleepProperties = SleepProperties()
     backup_properties: BackupProperties = BackupProperties(
         interval=60, max_backups=1, strategy=BackupStrategy.EXPONENTIAL, enabled=False
