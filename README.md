@@ -2,8 +2,7 @@
 
 Silkjam orchestrates on-demand Minecraft servers behind a TCP proxy. It starts
 backends when players join, manages server and RCON ports, tracks server status,
-and can proxy Simple Voice Chat UDP traffic. The web API is served through
-Caddy alongside the small frontend.
+and can proxy Simple Voice Chat UDP traffic.
 
 ## Quick start
 
@@ -16,14 +15,13 @@ docker compose up --build
 
 The sample configuration uses `mc.localhost`, exposes the API on
 `http://localhost:8500`, Minecraft on TCP port `25565`, and Simple Voice Chat
-on UDP port `24454`. It uses `CADDY_TLS=tls internal`, which creates a local
-certificate; browsers may require Caddy's local CA to be trusted before HTTPS
-is shown as trusted.
+on UDP port `24454`. `CADDY_TLS=tls internal` uses a local certificate; trust
+Caddy's local CA if you want browsers to accept it.
 
 Runtime data is stored under `DATA_VOLUME` (by default `./volumes/data` in the
 sample). On first start Silkjam creates `config.json` there. Edit that file to
-add backend servers and routes, then restart the service after configuration
-changes.
+add backend servers and routes, then preview and reload through the API (see below).
+Reload validates the file without rewriting it or filling in defaults on disk.
 
 ## Configuration
 
@@ -35,6 +33,8 @@ Environment variables configure the container and public endpoints:
 | `MINECRAFT_PORT` | Host TCP port mapped to the default proxy port. |
 | `VOICECHAT_PORT` | Host UDP port for Simple Voice Chat; it must match the proxy's `voice_port`. |
 | `API_PORT` | Host port mapped to the internal API port 8000. |
+| `MANAGEMENT_ALLOWED_HOSTS` | Comma-separated management hostnames/IPs; defaults to `localhost,127.0.0.1`. Does not change network binding. |
+| `MANAGEMENT_ALLOWED_ORIGINS` | Comma-separated browser origins, including scheme and port. Compose defaults match `API_PORT`; override for other SSH forwarding ports or local DNS names. |
 | `CADDY_TLS` | Set `tls internal` for local development; leave empty for Caddy's public certificate handling. |
 | `DATA_VOLUME`, `CADDY_VOLUME` | Persistent host paths or named volumes for Silkjam and Caddy data. |
 | `SERVER_PORTS` | Inclusive internal allocation range, such as `40000:45000`. |
@@ -48,15 +48,13 @@ and accepts voice datagrams only from a player's Minecraft TCP source IP; set it
 to `false` for deployments where TCP and UDP legitimately use different client
 IPs.
 
-Server entries control the Minecraft version, sleep behavior, backup behavior,
-and per-backend `jvm_flags` (default: `-Xmx2G`). Backups retain world archives
-using the selected strategy and run safely while the server is offline. The
-optional `backup_when_running` setting can defer a due backup, take a
-best-effort RCON-coordinated archive, or restart the server to archive it
-offline. `clock` selects whether the interval uses world gameplay time or real
-time. When a voice-enabled backend is routed through exactly one voice-enabled
-proxy, Silkjam writes that public `DOMAIN:voice_port` value to the backend's
-`voice_host` property automatically.
+Server entries control sleep, backups, and `jvm_flags` (default: `-Xmx2G`).
+A sleep timeout of `null` disables idle sleep and starts the server automatically.
+Backup `clock` selects gameplay or real time; `backup_when_running` accepts
+`"disabled"` or an object with `mode: "rcon_flush"` or `mode: "restart"` to back up
+while running or restart to archive offline, respectively.
+When a backend has exactly one voice-enabled proxy, Silkjam automatically sets
+its public `voice_host` to `DOMAIN:voice_port`.
 
 For example:
 
@@ -73,7 +71,6 @@ For example:
   },
   "server_listing": {
     "survival": {
-      "version": {"name": "1.21.4", "protocol": 769},
       "sleep_properties": {"timeout": 300, "motd": null},
       "backup_properties": {
         "interval": 60,
@@ -90,6 +87,58 @@ For example:
 }
 ```
 
+Observed server versions are cached in each server's `silkjam-state.json`, not
+configured in `config.json`. Servers with unknown versions start to discover them.
+
+## Applying configuration while running
+
+The API is unauthenticated. Keep it on loopback and use SSH forwarding for remote
+administration; do not expose it publicly or on a LAN without authentication.
+Caddy blocks public `/api/*` requests. Host/origin checks are not authentication.
+
+API documentation is at `http://localhost:8500/api/docs`. Endpoints:
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/v1/config` | Accepted desired configuration with defaults, plus revision. |
+| `GET /api/v1/config/file` | Raw disk contents as text, even if invalid/unapplied; `ETag` is its fingerprint. |
+| `GET /api/v1/config/status` | Resource health, pending changes/restarts, and unapplied file edits. |
+| `POST /api/v1/config/preview` | Preview the disk file with no body, or a submitted JSON candidate; no side effects. |
+| `POST /api/v1/config/reload` | Accept the current disk file without rewriting; optional `If-Match` revision. |
+| `PUT /api/v1/config` | Submit a complete JSON configuration; required `If-Match` revision. Persist atomically before applying. |
+
+For manual edits:
+
+```bash
+curl -X POST http://localhost:8500/api/v1/config/preview
+curl -X POST http://localhost:8500/api/v1/config/reload
+curl http://localhost:8500/api/v1/config/status
+```
+
+For API edits, obtain `revision` from `GET /api/v1/config`, edit its `config` object,
+then send **only that object** as the request body:
+
+```bash
+curl -X PUT http://localhost:8500/api/v1/config \
+  -H 'Content-Type: application/json' \
+  -H 'If-Match: <revision>' \
+  --data-binary @candidate.json
+```
+
+HTTP 202 means accepted, not ready: Silkjam applies resource changes in the
+background. Check `/status` for progress and failures. Disabling/removing a backend
+stops it gracefully without deleting files or backups. JVM flags and voice-host
+changes take effect on its next start.
+
+Revisions identify normalized configuration content. Stale revisions or API saves
+over unapplied file edits return 409; reload manual edits before saving through
+the API. Avoid editing the file during API saves. After resolving a resource
+failure, reload to retry it. To swap occupied proxy ports, disable their owners first.
+
+For browser access through a custom hostname or SSH forwarding port, update both
+`MANAGEMENT_ALLOWED_HOSTS` and `MANAGEMENT_ALLOWED_ORIGINS` (full scheme, host,
+and port). These allowlists do not change network binding.
+
 ## Production deployment
 
 Set `DOMAIN` to a public DNS name pointing at the host, use persistent volumes,
@@ -98,9 +147,15 @@ TCP ports 443 and 25565 and the configured UDP voice port through your firewall
 and container runtime. Ensure the configured ownership (`PUID`/`PGID`) can read
 and write the data and Caddy volumes.
 
-Before exposing the service, set a real domain, use production volume paths,
-and review `config.json` routes and server settings. Keep `DEBUG=false` unless
-you are diagnosing an issue.
+Review `config.json` routes and keep `DEBUG=false` unless diagnosing an issue.
+
+Run exactly one Uvicorn worker. Do not use multiple workers or development
+auto-reload against live Minecraft worlds: each process would own an orchestrator.
+For direct Python development, set `DOMAIN` and `DATA_ROOT`, then run:
+
+```bash
+uv run uvicorn --app-dir app backend.apps.api.main:app --host 127.0.0.1 --port 8000
+```
 
 ## Development commands
 

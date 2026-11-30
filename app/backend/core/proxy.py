@@ -139,11 +139,16 @@ class MCProxy(BaseUnit):
         # player UUID -> { session ID -> (connection time, profile, backend, TCP peer IP) }
         self.player_sessions: dict[uuid.UUID, dict[int, PlayerSession]] = {}
         self.player_session_tasks: set[asyncio.Task[None]] = set()
+        self.client_tasks: set[asyncio.Task[None]] = set()
+        self._closing = False
+        self.retiring = False
         self.voice_bridges: dict[tuple[uuid.UUID, MCBackend], VoiceBridge] = {}
         self.voice_packet_queue: asyncio.Queue[VoicePacket] = asyncio.Queue(
             maxsize=VOICE_PACKET_QUEUE_SIZE
         )
         self.voice_queue_drops = 0
+        self._voice_tasks: list[asyncio.Task[None]] = []
+        self._prepared_voice: tuple[asyncio.DatagramTransport, VoiceProxy] | None = None
 
         self.log = PrefixLoggerAdapter(logger, {"proxy": self.name})
 
@@ -156,6 +161,7 @@ class MCProxy(BaseUnit):
         return self.listing.voice_port
 
     async def _start(self) -> None:
+        self._closing = False
         if self.voice_port is None:
             self.log.info("Starting proxy server on TCP port %s", self.port)
         else:
@@ -165,13 +171,93 @@ class MCProxy(BaseUnit):
                 self.voice_port,
             )
         self.stack = AsyncExitStack()
-        self.proxy_server = await asyncio.start_server(self._handle_client, "0.0.0.0", self.port)
-        self.httpx_client = httpx.AsyncClient()
-        await self.stack.enter_async_context(self.proxy_server)
-        await self.stack.enter_async_context(self.httpx_client)
+        try:
+            self.proxy_server = await asyncio.start_server(
+                self._handle_client, "0.0.0.0", self.port
+            )
+            await self.stack.enter_async_context(self.proxy_server)
+            self.httpx_client = httpx.AsyncClient()
+            await self.stack.enter_async_context(self.httpx_client)
+            if self.voice_port is not None:
+                self._prepared_voice = await self._bind_voice(self.voice_port)
+        except BaseException:
+            await self.stack.aclose()
+            raise
+
+    async def _bind_voice(self, port: int) -> tuple[asyncio.DatagramTransport, VoiceProxy]:
+        """Bind one UDP voice listener and return its transport and protocol."""
+        return await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: VoiceProxy(self._queue_voice_packet, self.log),
+            local_addr=("0.0.0.0", port),
+        )
+
+    async def configure(self, listing: ProxyListing) -> None:
+        """Bind replacements before retiring listeners; keep working ones on failure."""
+        server: asyncio.Server | None = None
+        voice: tuple[asyncio.DatagramTransport, VoiceProxy] | None = None
+        voice_changed = listing.voice_port != self.voice_port
+        try:
+            if listing.port != self.port:
+                server = await asyncio.start_server(self._handle_client, "0.0.0.0", listing.port)
+            if voice_changed and listing.voice_port is not None:
+                voice = await self._bind_voice(listing.voice_port)
+            if voice_changed:
+                await self._stop_voice_tasks()
+                if self._prepared_voice is not None:
+                    self._prepared_voice[0].close()
+                    self._prepared_voice = None
+                self._close_all_voice_bridges("voice listener configuration changed")
+                while not self.voice_packet_queue.empty():
+                    self.voice_packet_queue.get_nowait()
+            if server is not None:
+                await self.stack.enter_async_context(server)
+                self.proxy_server.close()
+                self.proxy_server = server
+                server = None
+            self.listing = listing.model_copy(deep=True)
+            if voice_changed:
+                self._prepared_voice = voice
+                voice = None
+                self._start_voice_tasks()
+            self.log.info(
+                "Applied proxy configuration (TCP %s, UDP %s)", self.port, self.voice_port
+            )
+        finally:
+            if server is not None:
+                server.close()
+                await server.wait_closed()
+            if voice is not None:
+                voice[0].close()
+
+    def _start_voice_tasks(self) -> None:
+        """Start listener, routing, and cleanup tasks when voice is enabled."""
+        if self.voice_port is not None:
+            self._voice_tasks = [
+                asyncio.create_task(self._run_voice_listener()),
+                asyncio.create_task(self._handle_voice_packets()),
+                asyncio.create_task(self._cleanup_voice_bridges()),
+            ]
+
+    async def _stop_voice_tasks(self) -> None:
+        """Cancel and drain voice tasks before replacing or retiring their resources."""
+        for task in self._voice_tasks:
+            task.cancel()
+        await asyncio.gather(*self._voice_tasks, return_exceptions=True)
+        self._voice_tasks.clear()
 
     async def _stop(self, *args: Any) -> None:
         self.log.info("Stopping proxy server")
+        self._closing = True
+        if hasattr(self, "proxy_server"):
+            self.proxy_server.close()
+        clients = tuple(self.client_tasks)
+        for task in clients:
+            task.cancel()
+        await asyncio.gather(*clients, return_exceptions=True)
+        await self._stop_voice_tasks()
+        if self._prepared_voice is not None:
+            self._prepared_voice[0].close()
+            self._prepared_voice = None
         for task in self.player_session_tasks:
             task.cancel()
         if self.player_session_tasks:
@@ -180,10 +266,8 @@ class MCProxy(BaseUnit):
         if self.voice_transport is not None:
             self.voice_transport.close()
             self.voice_transport = None
-        await self.stack.__aexit__(*args)
-        del self.httpx_client
-        del self.proxy_server
-        del self.stack
+        if hasattr(self, "stack"):
+            await self.stack.__aexit__(*args)
 
     async def _identify_backend(
         self, packet_reader: PacketReader, conn_logger: logging.Logger | logging.LoggerAdapter[Any]
@@ -201,7 +285,7 @@ class MCProxy(BaseUnit):
                     if subdomain in self.listing.subdomains:
                         # Backend identified with legacy ping
                         server_name = self.listing.subdomains[subdomain]
-                        if self.listing.subdomains[subdomain] in self.backends:
+                        if server_name in self.backends and not self.backends[server_name].retiring:
                             backend = self.backends[server_name]
                             conn_logger.debug("Found server %s at %s", backend.name, server_address)
                             return backend, handshake
@@ -226,7 +310,10 @@ class MCProxy(BaseUnit):
                         if subdomain in self.listing.subdomains:
                             # Backend identified with legacy ping
                             server_name = self.listing.subdomains[subdomain]
-                            if self.listing.subdomains[subdomain] in self.backends:
+                            if (
+                                server_name in self.backends
+                                and not self.backends[server_name].retiring
+                            ):
                                 backend = self.backends[server_name]
                                 conn_logger.debug(
                                     "Found server %s at %s", backend.name, server_address
@@ -506,6 +593,7 @@ class MCProxy(BaseUnit):
                     )
 
             initial_data += packet_reader.unparsed.tobytes()
+
             async def forward(
                 initial_data: bytes,
                 src_reader: asyncio.StreamReader,
@@ -533,9 +621,7 @@ class MCProxy(BaseUnit):
                     )
                 ),
                 asyncio.create_task(
-                    forward(
-                        b"", backend_reader, packet_writer.writer, f"{backend.name} -> client"
-                    )
+                    forward(b"", backend_reader, packet_writer.writer, f"{backend.name} -> client")
                 ),
             )
             try:
@@ -567,7 +653,12 @@ class MCProxy(BaseUnit):
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        self.client_tasks.add(task)
         try:
+            if self._closing or self.retiring:
+                return
             peername = writer.get_extra_info("peername")
             if peername is None:
                 raise ConnectionError("Could not determine client address")
@@ -648,9 +739,12 @@ class MCProxy(BaseUnit):
         except Exception as err:
             conn_logger.exception("Exception caught while handling client: %s", err)
         finally:
-            writer.close()
-            with suppress(OSError, RuntimeError):
-                await writer.wait_closed()
+            try:
+                writer.close()
+                with suppress(OSError, RuntimeError):
+                    await writer.wait_closed()
+            finally:
+                self.client_tasks.discard(task)
 
     async def _get_or_create_voice_bridge(
         self, player_id: uuid.UUID, addr: tuple[str | Any, int]
@@ -665,6 +759,9 @@ class MCProxy(BaseUnit):
             tracked_sessions.values(),
             key=lambda session: session[0],
         )
+        if backend.retiring:
+            self._close_player_voice_bridges(player_id, "backend is retiring")
+            return None
         if self.listing.voice_ip_binding and addr[0] != client_ip:
             self.log.debug(
                 "Dropped voice packet for player %s from %s: does not match TCP peer IP %s",
@@ -756,10 +853,14 @@ class MCProxy(BaseUnit):
             transport: asyncio.DatagramTransport | None = None
 
             try:
-                transport, protocol = await loop.create_datagram_endpoint(
-                    lambda: VoiceProxy(self._queue_voice_packet, self.log),
-                    local_addr=("0.0.0.0", voice_port),
-                )
+                if self._prepared_voice is not None:
+                    transport, protocol = self._prepared_voice
+                    self._prepared_voice = None
+                else:
+                    transport, protocol = await loop.create_datagram_endpoint(
+                        lambda: VoiceProxy(self._queue_voice_packet, self.log),
+                        local_addr=("0.0.0.0", voice_port),
+                    )
                 self.voice_transport = transport
                 restart_delay = VOICE_LISTENER_RESTART_DELAY
                 await protocol.closed.wait()
@@ -798,22 +899,14 @@ class MCProxy(BaseUnit):
             self.log.debug("Stopped voice packet handler")
 
     async def run(self) -> None:
-        voice_tasks: list[asyncio.Task[None]] = []
         try:
             await self.start()
-            if self.voice_port is not None:
-                voice_tasks = [
-                    asyncio.create_task(self._run_voice_listener()),
-                    asyncio.create_task(self._handle_voice_packets()),
-                    asyncio.create_task(self._cleanup_voice_bridges()),
-                ]
-            await self.proxy_server.serve_forever()
+            self._start_voice_tasks()
+            # start_server already accepts connections. Listener replacement must
+            # not finish this unit or cancel existing TCP sessions.
+            await asyncio.Event().wait()
         finally:
-            for task in voice_tasks:
-                task.cancel()
-            for task in voice_tasks:
-                with suppress(asyncio.CancelledError):
-                    await task
+            await self._stop_voice_tasks()
 
     def __repr__(self) -> str:
         return f"MCProxy('{self.name}')"

@@ -31,9 +31,23 @@ To add a dependency, use `uv add <package>` (or `uv add --dev <package>`); this 
 
 Target Python 3.14 and use four-space indentation. Ruff has a 100-character line limit and enforces `E`, `F`, import sorting, bugbear, and pyupgrade rules. Run the formatter before committing, then address lint failures rather than broadly disabling rules. Use `snake_case` for functions, variables, and modules; `PascalCase` for classes; and precise type annotations. Mypy is strict—keep dependency workarounds as narrow stubs in `stubs/` rather than introducing `Any` broadly.
 
+Add short docstrings to new functions. Class docstrings should explain their
+purpose and intended usage.
+Prefer context managers for paired setup/teardown lifecycles rather than separate
+public `start()`/`close()` methods.
+Use concrete dataclasses, typed dictionaries, or Pydantic models for structured
+return values instead of generic `dict[str, object]` containers where possible.
+Preserve existing comments and log messages unless the behavior changes make
+them obsolete; move or update them as needed during refactoring.
+
 ## Commit & Pull Request Guidelines
 
 Use concise, imperative commit subjects, such as `Fix uvicorn commands` or `Add caddy TLS option`. Keep unrelated formatting or refactoring separate from functional changes. Pull requests should explain the behavior change, note configuration or migration implications, link an issue when available, and include verification results. Include screenshots only for user-visible API or frontend changes.
+
+Name development branches `task/<task-description>`. When asked for commit-by-commit
+review, organize focused commits in review order, keep a reference to the complete
+series, and expose one commit's changes at a time in the index. Print its commit
+message and wait for approval before advancing. Do not add commit attributions.
 
 ## Configuration & Security
 

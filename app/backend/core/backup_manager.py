@@ -20,6 +20,7 @@ from backend.models import (
 from backend.supervisor import BaseUnit
 from backend.utils.backup_strategies import get_fixed_stale_backups, get_stale_backups
 from backend.utils.logger_adapters import PrefixLoggerAdapter
+from backend.utils.persistence import atomic_output
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ class MCBackupManager(BaseUnit):
         self.log = PrefixLoggerAdapter(logger, {"server": server_name})
 
         self._lock = asyncio.Lock()
-        self._restart_requested = False
+        self._policy_lock = asyncio.Lock()
         self._next_attempt = 0.0
         self._failure_backoff = self.FAILURE_BACKOFF_INITIAL
 
@@ -76,6 +77,16 @@ class MCBackupManager(BaseUnit):
 
     async def _stop(self, *args: object) -> None:
         return None
+
+    @asynccontextmanager
+    async def configuration_update(self) -> AsyncGenerator[None]:
+        """Wait for ongoing work before the caller installs policy and backend settings.
+
+        Always acquire the policy lock before the archive lock. Shutdown/startup
+        checks use only the archive lock so a restart can request its own backup.
+        """
+        async with self._policy_lock, self._lock:
+            yield
 
     def load_world_ticks(self) -> int | None:
         level_path = self.root / "world" / "level.dat"
@@ -166,9 +177,8 @@ class MCBackupManager(BaseUnit):
         name = f"world_{created_at_ns}_{game_ticks}.tar.gz"
         backup = self.backup_root / name
         tmp = self.backup_root / f"{name}.part"
-        try:
+        with atomic_output(tmp.open("w+b"), backup):
             for attempt in range(1, self.TAR_RETRIES + 1):
-                tmp.unlink(missing_ok=True)
                 returncode, _, stderr = await self._run_process(
                     "tar",
                     "-czf",
@@ -191,7 +201,6 @@ class MCBackupManager(BaseUnit):
                         stderr=asyncio.subprocess.PIPE,
                     )
                     if verify_code == 0:
-                        tmp.replace(backup)
                         return Backup(backup, created_at_ns, game_ticks)
                     raise RuntimeError(
                         f"Could not validate backup {name}: "
@@ -213,10 +222,6 @@ class MCBackupManager(BaseUnit):
                     f"Creating backup {name} failed with return code {returncode}: {stderr_text}"
                 )
             raise RuntimeError(f"Creating backup {name} exhausted all retries")
-        finally:
-            if tmp.exists():
-                self.log.warning("Removing partial backup %s", tmp.name)
-                tmp.unlink(missing_ok=True)
 
     @asynccontextmanager
     async def _autosave_off(self) -> AsyncGenerator[AsyncRCONClient]:
@@ -270,8 +275,11 @@ class MCBackupManager(BaseUnit):
             await asyncio.wait_for(client.command("say §2Backup succeeded"), self.RCON_TIMEOUT)
         self.log.info("Live backup finished; automatic saving restored to its previous state")
 
-    async def _reconcile(self, *, offline: bool) -> RestartBackupProperties | None:
+    async def _reconcile(self, *, offline: bool | None) -> RestartBackupProperties | None:
+        """Evaluate eligibility and serialize archive work under the current policy."""
         async with self._lock:
+            if offline is None:
+                offline = not self.server_running()
             if time.monotonic() < self._next_attempt:
                 return None
             game_ticks = self.load_world_ticks()
@@ -294,23 +302,23 @@ class MCBackupManager(BaseUnit):
                 await self._create_live_backup(backups, game_ticks)
                 self._failure_backoff = self.FAILURE_BACKOFF_INITIAL
                 return None
-            if self._restart_requested:
-                return None
-            self._restart_requested = True
             return mode
 
     async def check_now(self, *, offline: bool | None = None) -> None:
         """Reconcile backups, optionally requiring an offline world."""
 
-        if offline is None:
-            offline = not self.server_running()
         try:
-            restart_properties = await self._reconcile(offline=offline)
-            if restart_properties is not None:
-                try:
-                    await self.restart_for_backup(restart_properties)
-                finally:
-                    self._restart_requested = False
+            if offline is True:
+                # A restart's shutdown/startup can re-enter here while it owns
+                # the policy lock. Never require that lock for an offline backup.
+                await self._reconcile(offline=True)
+            else:
+                async with self._policy_lock:
+                    # Re-evaluate after waiting; an earlier restart may already
+                    # have created the required backup or changed server state.
+                    restart_properties = await self._reconcile(offline=offline)
+                    if restart_properties is not None:
+                        await self.restart_for_backup(restart_properties)
         except Exception as err:
             self.log.exception("Backup check failed: %s", err)
             self._next_attempt = time.monotonic() + self._failure_backoff

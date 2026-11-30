@@ -70,6 +70,7 @@ class Supervisor(BaseUnit):
         status: Status = Status.READY
         task: asyncio.Task[BaseException | None] | None = None
         result: BaseException | None = None
+        stop_error: BaseException | None = None
 
         # Set to true when a START command is in the queue, or the unit is
         # starting after the START command has been processed.
@@ -157,6 +158,7 @@ class Supervisor(BaseUnit):
         logger.debug("Running %s", unit)
         state = self._units[unit]
         state.result = None
+        state.stop_error = None
         state.done_entering.clear()
         state.done_exiting.clear()
 
@@ -220,6 +222,7 @@ class Supervisor(BaseUnit):
                 else:
                     await unit.__aexit__(None, None, None)
             except BaseException as err:  # Exit failed
+                state.stop_error = err
                 if isinstance(err, asyncio.CancelledError):
                     logger.error("%s canceled while exiting", unit)
                 else:
@@ -413,7 +416,10 @@ class Supervisor(BaseUnit):
                         if unit in self._units:
                             state = self._units[unit]
                             logger.info("%s is done with status %s", unit, state.status)
-                            state.task = None
+                            # A queued START may already have installed a new
+                            # task before this old completion is consumed.
+                            if state.task is t:
+                                state.task = None
                         del self._running_unit_tasks[t]
 
                 # Handle pending events and units
@@ -524,6 +530,7 @@ class Supervisor(BaseUnit):
         state = self._units[unit]
         if state.status == Status.READY or state.status == Status.STOPPED:
             if not state.pending_start:
+                state.done_exiting.clear()
                 self._command_queue.put_nowait((self.Command.START, unit))
                 state.pending_start = True
             state.status = Status.READY
@@ -764,6 +771,14 @@ class Supervisor(BaseUnit):
         if unit not in self._units:
             return None
         return self._units[unit].status
+
+    def stop_error(self, unit: BaseUnit) -> BaseException | None:
+        """Return an exit failure separately from normal task cancellation."""
+        return self._units[unit].stop_error
+
+    def result(self, unit: BaseUnit) -> BaseException | None:
+        """Return the most recent lifecycle result for resource health reporting."""
+        return self._units[unit].result
 
     def is_ready(self, unit: BaseUnit) -> bool | None:
         """Check wether a unit is currently ready.

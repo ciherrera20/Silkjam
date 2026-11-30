@@ -19,8 +19,6 @@
 - Add Ferium mod management and server-version upgrades.
 - Create API endpoints to create/delete proxies and servers, upload/download
   worlds, and enable/disable proxies and servers.
-- Watch configuration-file changes and apply them, accounting for changes that
-  require a server restart.
 - Enforce backend-specific IP bans in the proxy.
 - Add a per-unit force-stop setting to the supervisor.
 - Limit concurrent server initialization, with a configurable maximum if
@@ -44,9 +42,6 @@
 ## Deployment and Architecture
 
 - Separate Caddy and the frontend into their own containers.
-- Merge the API and orchestrator into one FastAPI application; retain
-  `MCOrchestrator` as an independent component, but remove the internal Unix
-  socket/WebSocket config synchronization.
 - Revisit the overall organization, including Docker/environment file layout
   and project-environment portability.
 
@@ -57,6 +52,9 @@
 
 ## Completed milestones
 
+- Unified the API and orchestrator in one process, with explicit configuration
+  preview/reload/submission, revision conflicts, and asynchronous reconciliation.
+- Separated observed server versions into per-server state files.
 - Added automatic local backups, including retry handling for files that change
   during reads and delayed retries after fatal errors.
 - Added a dedicated status-checking unit, including a final player-count check
