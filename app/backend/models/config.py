@@ -7,6 +7,7 @@ from pydantic import BaseModel, model_validator
 
 from backend.models.proxy_listing import ProxyListing
 from backend.models.server_listing import ServerListing
+from backend.utils.persistence import atomic_write
 
 SUBDOMAIN_REGEX: re.Pattern[str] = re.compile(r"(?:(?!-)[a-zA-Z0-9\-]+\.)*?(?!-)[a-zA-Z0-9\-]+")
 
@@ -55,13 +56,7 @@ class Config(BaseModel):
 
     @classmethod
     def load(cls, path: Path) -> Self:
-        path.touch(exist_ok=True)
-        if path.stat().st_size > 0:
-            config = cls.model_validate(json.loads(path.read_text()), by_alias=True)
-        else:
-            config = cls.default()
-            config.dump(path)
-        return config
+        return cls.model_validate(json.loads(path.read_text()), by_alias=True)
 
     def dump(self, path: Path) -> None:
-        path.write_text(self.model_dump_json(indent=4, by_alias=True))
+        atomic_write(path, self.model_dump_json(indent=4, by_alias=True))
