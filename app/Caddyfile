@@ -10,9 +10,9 @@
     }
 
     # -----------------------------
-    # Reverse proxy for API
+    # Management API is only available through the loopback-published port.
     # -----------------------------
-    reverse_proxy /api/* http://localhost:8000
+    respond /api/* 404
 
     # -----------------------------
     # Serve static files with auth
@@ -20,6 +20,7 @@
     handle_path /static/* {
         forward_auth http://localhost:8000 {
             uri /api/v1/auth/static
+            header_up Host localhost:8000
             header_up X-Filepath {path}
         }
         file_server {
