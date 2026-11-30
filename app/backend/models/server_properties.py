@@ -109,7 +109,12 @@ class ServerProperties(BaseModel):
 
         if path.stat().st_size > 0:
             props, _ = parse_properties(path)
-            config = cls.model_validate(props, by_alias=True)
+            # Our default file has blank optional ports until the first launch.
+            values: dict[str, str | None] = dict(props)
+            for key in ("server-port", "rcon.port", "rcon.password"):
+                if values.get(key) == "":
+                    values[key] = None
+            config = cls.model_validate(values, by_alias=True)
         else:
             config = cls.default()
             config.dump(path)

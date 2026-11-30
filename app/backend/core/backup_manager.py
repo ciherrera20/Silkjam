@@ -68,7 +68,7 @@ class MCBackupManager(BaseUnit):
         self.log = PrefixLoggerAdapter(logger, {"server": server_name})
 
         self._lock = asyncio.Lock()
-        self._restart_requested = False
+        self._policy_lock = asyncio.Lock()
         self._next_attempt = 0.0
         self._failure_backoff = self.FAILURE_BACKOFF_INITIAL
 
@@ -77,6 +77,16 @@ class MCBackupManager(BaseUnit):
 
     async def _stop(self, *args: object) -> None:
         return None
+
+    @asynccontextmanager
+    async def configuration_update(self) -> AsyncGenerator[None]:
+        """Wait for ongoing work before the caller installs policy and backend settings.
+
+        Always acquire the policy lock before the archive lock. Shutdown/startup
+        checks use only the archive lock so a restart can request its own backup.
+        """
+        async with self._policy_lock, self._lock:
+            yield
 
     def load_world_ticks(self) -> int | None:
         level_path = self.root / "world" / "level.dat"
@@ -265,8 +275,11 @@ class MCBackupManager(BaseUnit):
             await asyncio.wait_for(client.command("say §2Backup succeeded"), self.RCON_TIMEOUT)
         self.log.info("Live backup finished; automatic saving restored to its previous state")
 
-    async def _reconcile(self, *, offline: bool) -> RestartBackupProperties | None:
+    async def _reconcile(self, *, offline: bool | None) -> RestartBackupProperties | None:
+        """Evaluate eligibility and serialize archive work under the current policy."""
         async with self._lock:
+            if offline is None:
+                offline = not self.server_running()
             if time.monotonic() < self._next_attempt:
                 return None
             game_ticks = self.load_world_ticks()
@@ -289,23 +302,23 @@ class MCBackupManager(BaseUnit):
                 await self._create_live_backup(backups, game_ticks)
                 self._failure_backoff = self.FAILURE_BACKOFF_INITIAL
                 return None
-            if self._restart_requested:
-                return None
-            self._restart_requested = True
             return mode
 
     async def check_now(self, *, offline: bool | None = None) -> None:
         """Reconcile backups, optionally requiring an offline world."""
 
-        if offline is None:
-            offline = not self.server_running()
         try:
-            restart_properties = await self._reconcile(offline=offline)
-            if restart_properties is not None:
-                try:
-                    await self.restart_for_backup(restart_properties)
-                finally:
-                    self._restart_requested = False
+            if offline is True:
+                # A restart's shutdown/startup can re-enter here while it owns
+                # the policy lock. Never require that lock for an offline backup.
+                await self._reconcile(offline=True)
+            else:
+                async with self._policy_lock:
+                    # Re-evaluate after waiting; an earlier restart may already
+                    # have created the required backup or changed server state.
+                    restart_properties = await self._reconcile(offline=offline)
+                    if restart_properties is not None:
+                        await self.restart_for_backup(restart_properties)
         except Exception as err:
             self.log.exception("Backup check failed: %s", err)
             self._next_attempt = time.monotonic() + self._failure_backoff

@@ -151,6 +151,134 @@ def test_archive_retry_keeps_the_supplied_file_open(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+def test_policy_update_waits_for_archive_and_restart(tmp_path: Path) -> None:
+    """Install properties only after archive and restart ownership is released."""
+
+    async def scenario() -> None:
+        """Check both lock boundaries independently without running a server."""
+        old = BackupProperties(interval=60, max_backups=1, enabled=True)
+        new = BackupProperties(interval=30, max_backups=2, enabled=True)
+        manager = make_backup_manager(tmp_path, old)
+
+        async def install() -> None:
+            """Install a policy only after the shared configuration guard is acquired."""
+            async with manager.configuration_update():
+                manager.properties = new.model_copy(deep=True)
+
+        for lock in (manager._lock, manager._policy_lock):
+            manager.properties = old
+            async with lock:
+                update = asyncio.create_task(install())
+                await asyncio.sleep(0)
+                assert not update.done()
+                assert manager.properties == old
+            await asyncio.wait_for(update, 1)
+            assert manager.properties == new
+            assert manager.properties is not new
+
+    asyncio.run(scenario())
+
+
+def test_restart_allows_offline_backup_and_rechecks_queued_requests(tmp_path: Path) -> None:
+    """Let shutdown back up under the old policy without scheduling a duplicate restart."""
+
+    async def scenario() -> None:
+        """Hold a restart while another check and a property update queue behind it."""
+        old = BackupProperties(
+            interval=60,
+            max_backups=1,
+            enabled=True,
+            backup_when_running=RestartBackupProperties(announce_at=[]),
+        )
+        new = BackupProperties(interval=30, max_backups=2, enabled=True)
+        manager = make_backup_manager(tmp_path, old)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        due = True
+        restarts = 0
+
+        async def commit(backups: list[Backup], game_ticks: int) -> None:
+            """Verify the restart's policy remains installed until its archive finishes."""
+            nonlocal due
+            assert manager.properties == old
+            due = False
+
+        async def restart(properties: RestartBackupProperties) -> None:
+            """Simulate shutdown re-entering the manager while the policy lock is held."""
+            nonlocal restarts
+            restarts += 1
+            assert properties == old.backup_when_running
+            entered.set()
+            await release.wait()
+            await manager.check_now(offline=True)
+
+        async def install() -> None:
+            """Apply the next policy only after the entire restart callback finishes."""
+            async with manager.configuration_update():
+                manager.properties = new.model_copy(deep=True)
+
+        manager.load_world_ticks = lambda: 100
+        manager.load_backups = lambda: []
+        manager.backup_due = lambda backups, game_ticks: due
+        manager._commit_backup = commit
+        manager.restart_for_backup = restart
+        first = asyncio.create_task(manager.check_now(offline=False))
+        await entered.wait()
+        second = asyncio.create_task(manager.check_now(offline=False))
+        update = asyncio.create_task(install())
+        await asyncio.sleep(0)
+        assert not second.done()
+        assert not update.done()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, second, update), 1)
+        assert restarts == 1
+        assert manager.properties == new
+        assert not manager._policy_lock.locked()
+        assert not manager._lock.locked()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_restart_failure_or_cancellation_releases_policy_lock(tmp_path: Path, cancel: bool) -> None:
+    """Do not strand configuration updates when the restart callback exits abnormally."""
+
+    async def scenario() -> None:
+        """Exercise exception and cancellation paths through restart ownership."""
+        old = BackupProperties(
+            interval=60,
+            max_backups=1,
+            enabled=True,
+            backup_when_running=RestartBackupProperties(announce_at=[]),
+        )
+        manager = make_backup_manager(tmp_path, old)
+        entered = asyncio.Event()
+
+        async def restart(properties: RestartBackupProperties) -> None:
+            """Fail immediately or remain pending until the test cancels this restart."""
+            entered.set()
+            if cancel:
+                await asyncio.Event().wait()
+            raise RuntimeError("restart failed")
+
+        manager.load_world_ticks = lambda: 100
+        manager.load_backups = lambda: []
+        manager.restart_for_backup = restart
+        task = asyncio.create_task(manager.check_now(offline=False))
+        await entered.wait()
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+        assert not manager._policy_lock.locked()
+        async with manager.configuration_update():
+            manager.properties = BackupProperties(interval=None, max_backups=0, enabled=False)
+
+    asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     backups: list[int] = []
     n = 5

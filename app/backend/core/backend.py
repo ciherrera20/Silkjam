@@ -27,6 +27,7 @@ from backend.utils.logger_adapters import PrefixLoggerAdapter
 logger = logging.getLogger(__name__)
 
 type PortCMFactory = Callable[[PortProtocol], AbstractContextManager[int]]
+type BackendConfiguration = tuple[ServerListing, str | None]
 
 
 def format_duration(seconds: int) -> str:
@@ -68,6 +69,9 @@ class MCBackend(Supervisor):
         self.port_factory: PortCMFactory = port_factory
         self.listing: ServerListing = listing
         self.state = ServerState.load(self.root)
+        self.retiring = False
+        self.active_jvm_flags: list[str] | None = None
+        self.active_voice_host: str | None = None
         self.supervisor: Supervisor = supervisor
         self.voice_host: str | None = voice_host
         self.stop_timeout: int = stop_timeout
@@ -154,6 +158,29 @@ class MCBackend(Supervisor):
     def backup_process_active(self) -> bool:
         return self.mcproc_starting() or self.mcproc_running() or self.mcproc_stopping()
 
+    async def configure(self, get_configuration: Callable[[], BackendConfiguration | None]) -> None:
+        """Wait for a safe policy boundary, then install the latest enabled declaration."""
+        async with self.backup_manager.configuration_update():
+            configuration = get_configuration()
+            if configuration is None or self.retiring:
+                return
+            listing, voice_host = configuration
+            self.backup_manager.properties = listing.backup_properties.model_copy(deep=True)
+            old_timeout = self.listing.sleep_properties.timeout
+            self.listing = listing.model_copy(deep=True)
+            self.voice_host = voice_host
+            if old_timeout != listing.sleep_properties.timeout:
+                self.sleep_timer.timeout = (
+                    None if self.online_players else listing.sleep_properties.timeout
+                )
+                if self.sleep_timer.started:
+                    self.sleep_timer.reset()
+                elif self.mcproc_running():
+                    self.start_unit_nowait(self.sleep_timer)
+                self._online_player_change.set()
+                if listing.sleep_properties.timeout is None:
+                    self.start_mcproc()
+
     def update_stats(self, stats: dict[str, Any]) -> None:
         self.online_players = stats["players"]["online"]
         version = Version(**stats["version"])
@@ -215,6 +242,8 @@ class MCBackend(Supervisor):
 
         # Start upstream server subprocess
         server_jar_file = self.root / "server.jar"
+        self.active_jvm_flags = list(self.listing.jvm_flags)
+        self.active_voice_host = self.voice_host
         self.server_proc = await asyncio.create_subprocess_exec(
             "java",
             *self.listing.jvm_flags,
@@ -253,8 +282,16 @@ class MCBackend(Supervisor):
         self.start_unit_nowait(self.status_checker)
 
     async def _stop(self, *args: Any) -> None:
-        # Stop running units
-        await super()._stop(*args)
+        # Stop process-bound tasks, but retain allocated ports until Java exits.
+        for unit in self._units:
+            self.stop_unit_nowait(unit, force=True)
+        if self._running_unit_tasks or not self._command_queue.empty():
+            await self.supervise_until(return_when=Supervisor.ALL_UNITS)
+
+        # Startup may fail before a Java process has been created.
+        if not hasattr(self, "server_proc"):
+            await super()._stop(*args)
+            return
 
         # We always create the process with pipes
         assert self.server_proc.stdin is not None
@@ -339,6 +376,8 @@ class MCBackend(Supervisor):
                     )
                     self.server_proc.send_signal(signal.SIGKILL)
                     self.log.warning("Sent SIGKILL to minecraft server process")
+            # Never release a backend's identity while Java can still be alive.
+            await self.server_proc.wait()
 
         # Log return code
         if self.server_proc.returncode == 0:
@@ -352,6 +391,7 @@ class MCBackend(Supervisor):
             await self.backup_manager.check_now(offline=True)
 
         await asyncio.gather(log_stdout_task, log_stderr_task)
+        await super()._stop(*args)
 
     async def read_stdout_until_done_initializing(self) -> None:
         assert self.server_proc.stdout is not None  # We always create the server process with pipes
@@ -546,8 +586,11 @@ class MCBackend(Supervisor):
         return stopping
 
     async def mcproc_done_starting(self) -> bool:
+        if self.retiring:
+            return False
         await self.supervisor.done_stopping(self)
-        self.supervisor.start_unit_nowait(self)
+        if self.retiring or not self.supervisor.start_unit_nowait(self):
+            return False
         return await self.supervisor.done_starting(self)
 
     async def mcproc_done_stopping(self) -> bool:
@@ -555,7 +598,8 @@ class MCBackend(Supervisor):
         return await self.supervisor.done_stopping(self)
 
     def start_mcproc(self) -> None:
-        self.supervisor.start_unit_nowait(self)
+        if not self.retiring:
+            self.supervisor.start_unit_nowait(self)
 
     def stop_mcproc(self) -> None:
         self.supervisor.stop_unit_nowait(self)
