@@ -169,6 +169,7 @@ class MCBackend(Supervisor):
             old_timeout = self.listing.sleep_properties.timeout
             self.listing = listing.model_copy(deep=True)
             self.voice_host = voice_host
+            self.log.info("Accepted backend configuration update")
             if old_timeout != listing.sleep_properties.timeout:
                 self.sleep_timer.timeout = (
                     None if self.online_players else listing.sleep_properties.timeout
@@ -192,6 +193,8 @@ class MCBackend(Supervisor):
             self.state.save(self.root)
 
     async def _start(self) -> None:
+        if hasattr(self, "server_proc") and self.server_proc.returncode is None:
+            raise RuntimeError("Cannot start Minecraft while its previous process is still running")
         await super()._start()
 
         await self.backup_manager.check_now(offline=True)
@@ -286,7 +289,9 @@ class MCBackend(Supervisor):
         for unit in self._units:
             self.stop_unit_nowait(unit, force=True)
         if self._running_unit_tasks or not self._command_queue.empty():
-            await self.supervise_until(return_when=Supervisor.ALL_UNITS)
+            # Teardown has cleared BaseUnit.started; the public wrapper would
+            # call start() and re-enter startup while Java is still running.
+            await self._supervise_until(return_when=Supervisor.ALL_UNITS)
 
         # Startup may fail before a Java process has been created.
         if not hasattr(self, "server_proc"):
@@ -514,7 +519,12 @@ class MCBackend(Supervisor):
                 self.log.warning("Could not announce backup restart: %s", err)
         await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
         self.log.info("Restarting server to create an offline backup")
-        await self.mcproc_done_stopping()
+        if not await self.mcproc_done_stopping():
+            raise RuntimeError("Could not stop Minecraft server for offline backup")
+        if self.server_proc.returncode is None:
+            raise RuntimeError(
+                "Minecraft server is still running after shutdown; refusing to restart"
+            )
         self.start_mcproc()
 
     async def supervise(self) -> None:
@@ -594,8 +604,10 @@ class MCBackend(Supervisor):
         return await self.supervisor.done_starting(self)
 
     async def mcproc_done_stopping(self) -> bool:
+        """Request shutdown and report cleanup success, not normal run cancellation."""
         self.supervisor.stop_unit_nowait(self)
-        return await self.supervisor.done_stopping(self)
+        await self.supervisor.done_stopping(self)
+        return self.supervisor.is_stopped(self) is True and self.supervisor.stop_error(self) is None
 
     def start_mcproc(self) -> None:
         if not self.retiring:

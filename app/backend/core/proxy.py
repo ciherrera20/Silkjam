@@ -220,7 +220,7 @@ class MCProxy(BaseUnit):
                 voice = None
                 self._start_voice_tasks()
             self.log.info(
-                "Applied proxy configuration (TCP %s, UDP %s)", self.port, self.voice_port
+                "Accepted proxy configuration (TCP %s, UDP %s)", self.port, self.voice_port
             )
         finally:
             if server is not None:
