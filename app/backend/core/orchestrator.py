@@ -6,12 +6,15 @@ import time
 from collections.abc import Coroutine, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from backend.core.backend import BackendConfiguration, MCBackend
 from backend.core.backup_manager import MCBackupManager
 from backend.core.configuration import ConfigurationRuntime
+from backend.core.events import EventBuffer
 from backend.core.ports import PortProtocol
 from backend.core.proxy import MCProxy
 from backend.models import UNKNOWN_VERSION, Config, ServerListing
@@ -23,6 +26,19 @@ from backend.models.configuration_views import (
     ResourceStatus,
     RuntimeStatus,
 )
+from backend.models.management import (
+    BackendCommand,
+    CompletedOperation,
+    ConfigurationEvent,
+    FailedOperation,
+    ManagementOperation,
+    OperationEvent,
+    PendingOperation,
+    ResourceCommand,
+    ResourceEvent,
+    RunningOperation,
+    SucceededOperation,
+)
 from backend.models.proxy_listing import ProxyListing
 from backend.supervisor import Supervisor
 
@@ -31,11 +47,32 @@ SERVER_PORTS = os.environ.get("SERVER_PORTS", "40000:45000")
 DOMAIN = os.environ["DOMAIN"]
 
 type Listener = tuple[PortProtocol, int]
-type OperationKind = Literal["configure", "retire"]
+type OperationKind = Literal["configure", "retire", "action"]
 
 
 class AcquirePortError(RuntimeError):
     pass
+
+
+class ManagementConflict(Exception):
+    """Reject a command that conflicts with desired configuration or lifecycle ownership."""
+
+
+@dataclass(frozen=True)
+class BackendReservation:
+    """Reserve a server directory until its operation releases ownership."""
+
+    root: Path
+
+
+@dataclass(frozen=True)
+class ProxyReservation:
+    """Reserve listener addresses until their operation finishes."""
+
+    listeners: frozenset[Listener]
+
+
+type ResourceReservation = BackendReservation | ProxyReservation
 
 
 @dataclass
@@ -45,8 +82,7 @@ class ResourceOperation:
     task: asyncio.Task[None]
     revision: str
     kind: OperationKind
-    root: Path | None = None
-    listeners: frozenset[Listener] = frozenset()
+    reservation: ResourceReservation
 
 
 @dataclass
@@ -89,6 +125,10 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
         self._blocked: dict[str, str] = {}
         self._observed: dict[str, str] = {}
         self._retry_tasks: dict[str, asyncio.Task[None]] = {}
+        self.events = EventBuffer()
+        self.actions: dict[str, PendingOperation | RunningOperation] = {}
+        self.recent_actions: list[CompletedOperation] = []
+        self._event_states: dict[str, str] = {}
 
         # Create server port range and keep track of allocated ports by protocol.
         self.server_port_range = tuple(int(p) for p in SERVER_PORTS.split(":"))
@@ -96,6 +136,175 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
             PortProtocol.TCP: set(),
             PortProtocol.UDP: set(),
         }
+
+    def request_action(self, command: ResourceCommand) -> ManagementOperation:
+        """Accept one resource-local command; its task outlives the HTTP request."""
+        kind, name, action = command.kind, command.name, command.action
+        key = f"{kind}/{name}"
+        listing = (
+            self.config.server_listing if kind == "backend" else self.config.proxy_listing
+        ).get(name)
+        if listing is None:
+            raise KeyError(name)
+        if self._closing or not listing.enabled:
+            raise ManagementConflict("Resource is disabled or service is shutting down")
+        existing = self.actions.get(key)
+        if existing is not None:
+            if existing.action == action:
+                return existing
+            raise ManagementConflict("Another action is in progress")
+        unit = self.backends.get(name) if kind == "backend" else self.proxies.get(name)
+        if unit is None or unit.retiring or key in self._operations:
+            raise ManagementConflict("Resource is registering, retiring, or being configured")
+        state = self._units[unit]
+        if (
+            self.is_starting(unit)
+            or self.is_stopping(unit)
+            or state.pending_start
+            or state.pending_stop
+        ):
+            raise ManagementConflict("Resource lifecycle transition is in progress")
+        if kind == "backend" and self.backends[name].backup_manager.busy:
+            raise ManagementConflict("Backup or policy update is in progress")
+        operation = PendingOperation(
+            id=uuid4(),
+            resource=key,
+            action=action,
+            created_at=datetime.now(UTC),
+        )
+        self.actions[key] = operation
+        if kind == "backend":
+            self.backends[name].control_in_progress = True
+        self._action_event(operation)
+        self._launch(
+            key,
+            "action",
+            self._execute_action(command, operation),
+            reservation=BackendReservation(self.backends[name].root.resolve())
+            if kind == "backend"
+            else ProxyReservation(self._listeners(self.proxies[name].listing)),
+        )
+        return operation
+
+    def _action_event(self, operation: ManagementOperation) -> None:
+        """Publish resource-scoped progress without leaking configuration or exception text."""
+        self.events.publish(
+            OperationEvent(
+                timestamp=datetime.now(UTC),
+                event="operation",
+                resource=operation.resource,
+                operation=operation,
+            )
+        )
+        logger.info(
+            "Operation %s %s %s: %s",
+            operation.id,
+            operation.resource,
+            operation.action,
+            operation.state,
+        )
+
+    async def _execute_action(self, command: ResourceCommand, pending: PendingOperation) -> None:
+        """Perform commands under the same identity reservation as reconciliation."""
+        name = command.name
+        key = pending.resource
+        operation = pending.running()
+        self.actions[key] = operation
+        self._action_event(operation)
+        try:
+            if isinstance(command, BackendCommand):
+                backend = self.backends[name]
+                async with backend.backup_manager.lifecycle_action():
+                    failures = backend.backup_manager.failure_count
+                    if command.action != "start":
+                        await self._wait_stopped(backend)
+                        if (
+                            hasattr(backend, "server_proc")
+                            and backend.server_proc.returncode is None
+                        ):
+                            raise RuntimeError("Java process is still running")
+                    if backend.backup_manager.failure_count != failures:
+                        raise RuntimeError("Shutdown backup failed")
+                    if command.action != "stop":
+                        current = self._backend_configuration(name)
+                        if current is None or backend.retiring or self._closing:
+                            raise ManagementConflict("Backend is no longer enabled")
+                        # Policy ownership excludes concurrent settings/archive changes.
+                        backend.apply_configuration(current)
+                        if self.stop_error(backend) is not None:
+                            raise RuntimeError("Backend cleanup failed")
+                        if not self.start_unit_nowait(backend):
+                            raise ManagementConflict("Backend cannot start during shutdown")
+                        if not await self.done_starting(backend) or not self.is_running(backend):
+                            raise RuntimeError("Backend startup failed")
+                        if backend.backup_manager.failure_count != failures:
+                            raise RuntimeError("Startup backup failed")
+            else:
+                proxy = self.proxies[name]
+                await self._wait_stopped(proxy)
+                current_proxy = self.config.proxy_listing.get(name)
+                if current_proxy is None or not current_proxy.enabled or proxy.retiring:
+                    raise ManagementConflict("Proxy is no longer enabled")
+                await self._configure_proxy(
+                    name, current_proxy.model_copy(deep=True), self.revision
+                )
+            result: SucceededOperation | FailedOperation = operation.succeed()
+        except asyncio.CancelledError:
+            result = operation.fail("Service shutting down")
+            raise
+        except BaseException as error:
+            logger.exception("Operation %s failed", operation.id)
+            result = operation.fail(type(error).__name__)
+            raise
+        finally:
+            self._action_event(result)
+            self.actions.pop(key, None)
+            self.recent_actions.append(result)
+            self.recent_actions = self.recent_actions[-100:]
+            if isinstance(command, BackendCommand):
+                self.backends[name].control_in_progress = False
+
+    def _publish_resource_events(self) -> None:
+        """Notify clients when resource observations change, without sending entire snapshots."""
+        snapshot = self.configuration_status()
+        states: dict[str, str] = {}
+        for kind, resources in (("backend", snapshot.backends), ("proxy", snapshot.proxies)):
+            for name, status in resources.items():
+                key = f"{kind}/{name}"
+                signature = repr(
+                    (
+                        status.state,
+                        status.observed_revision,
+                        status.failure_revision,
+                        status.lifecycle,
+                        status.retiring,
+                        getattr(status, "pending_restart", False),
+                        getattr(status, "online_players", None),
+                        getattr(status, "version", None),
+                    )
+                )
+                states[key] = signature
+                if self._event_states.get(key) != signature:
+                    self.events.publish(
+                        ResourceEvent(
+                            timestamp=datetime.now(UTC),
+                            event="resource",
+                            resource=key,
+                            revision=self.revision,
+                            state=status.state,
+                        )
+                    )
+        for key in self._event_states.keys() - states.keys():
+            self.events.publish(
+                ResourceEvent(
+                    timestamp=datetime.now(UTC),
+                    event="resource",
+                    resource=key,
+                    state="removed",
+                    revision=self.revision,
+                )
+            )
+        self._event_states = states
 
     def set_desired_config(self, config: Config, revision: str) -> None:
         """Publish intent only; lifecycle work belongs to the supervision loop."""
@@ -111,6 +320,16 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
         # An explicit reload can retry failed resources without changing content.
         self._retry_requested = True
         self._changed.set()
+        for kind, names in (("backend", config.server_listing), ("proxy", config.proxy_listing)):
+            for name in names:
+                self.events.publish(
+                    ConfigurationEvent(
+                        timestamp=datetime.now(UTC),
+                        event="configuration",
+                        resource=f"{kind}/{name}",
+                        revision=revision,
+                    )
+                )
 
     @staticmethod
     def _listeners(listing: ProxyListing) -> frozenset[Listener]:
@@ -131,7 +350,8 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
         for proxy in self.proxies.values():
             listeners.update(self._listeners(proxy.listing))
         for operation in self._operations.values():
-            listeners.update(operation.listeners)
+            if isinstance(operation.reservation, ProxyReservation):
+                listeners.update(operation.reservation.listeners)
         return {port for transport, port in listeners if transport is protocol}
 
     @contextmanager
@@ -257,15 +477,14 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
         kind: OperationKind,
         work: Coroutine[Any, Any, None],
         *,
-        root: Path | None = None,
-        listeners: frozenset[Listener] = frozenset(),
+        reservation: ResourceReservation,
     ) -> None:
         """Track one lifecycle operation and wake reconciliation on completion."""
         timer = self._retry_tasks.pop(key, None)
         if timer is not None:
             timer.cancel()
         task = asyncio.create_task(work)
-        self._operations[key] = ResourceOperation(task, self.revision, kind, root, listeners)
+        self._operations[key] = ResourceOperation(task, self.revision, kind, reservation)
         task.add_done_callback(lambda _: self._changed.set())
 
     async def _retry_after(self, delay: float) -> None:
@@ -341,7 +560,11 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
             if other_name != name and backend.root.resolve() == root:
                 return f"Server directory is still owned by backend/{other_name}"
         for key, operation in self._operations.items():
-            if key != f"backend/{name}" and operation.root == root:
+            if (
+                key != f"backend/{name}"
+                and isinstance(operation.reservation, BackendReservation)
+                and operation.reservation.root == root
+            ):
                 return f"Server directory is reserved by {key}"
         return None
 
@@ -355,7 +578,11 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
             if other_name != name and desired & self._listeners(proxy.listing):
                 return f"Listener address is still owned by proxy/{other_name}"
         for key, operation in self._operations.items():
-            if key != f"proxy/{name}" and desired & operation.listeners:
+            if (
+                key != f"proxy/{name}"
+                and isinstance(operation.reservation, ProxyReservation)
+                and desired & operation.reservation.listeners
+            ):
                 return f"Listener address is reserved by {key}"
         return None
 
@@ -377,6 +604,7 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
         ):
             raise RuntimeError(f"Backend {name} has not finished cleanup")
         del self.backends[name]
+        backend.console.close()
         del self.backup_managers[name]
         logger.info("Retired backend %s; server files retained", name)
 
@@ -405,6 +633,7 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
                 # Preserve ambiguity warnings when applying, not on every comparison.
                 self.get_voice_host(name)
             backend = MCBackend(name, root, self.acquire_port, listing, self, voice_host)
+            backend.on_status_change = self._changed.set
             self.backends[name] = backend
             self.backup_managers[name] = backend.backup_manager
             self.add_unit(
@@ -492,7 +721,7 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
                         key,
                         "retire",
                         self._retire_backend(name, backend),
-                        root=backend.root.resolve(),
+                        reservation=BackendReservation(backend.root.resolve()),
                     )
         # Clean up proxies removed or disabled in the listing.
         for name, proxy in tuple(self.proxies.items()):
@@ -505,7 +734,7 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
                         key,
                         "retire",
                         self._retire_proxy(name, proxy),
-                        listeners=self._listeners(proxy.listing),
+                        reservation=ProxyReservation(self._listeners(proxy.listing)),
                     )
         # Start or update servers in the listing when their resources are available.
         for name, listing in self.config.server_listing.items():
@@ -533,7 +762,7 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
                 key,
                 "configure",
                 self._configure_backend(name, listing.model_copy(deep=True), host, self.revision),
-                root=root,
+                reservation=BackendReservation(root),
             )
         # Start or update proxies in the listing when their resources are available.
         for name, listing_proxy in self.config.proxy_listing.items():
@@ -554,7 +783,7 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
                 key,
                 "configure",
                 self._configure_proxy(name, listing_proxy.model_copy(deep=True), self.revision),
-                listeners=self._listeners(listing_proxy),
+                reservation=ProxyReservation(self._listeners(listing_proxy)),
             )
         # Undeclared resources without an instance have nothing left to reconcile.
         desired = {
@@ -613,7 +842,9 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
             reason=reason,
             desired_revision=self.revision,
             observed_revision=self._observed.get(key),
-            operation_revision=operation.revision if operation else None,
+            operation_revision=operation.revision
+            if operation is not None and operation.kind != "action"
+            else None,
             failure_revision=failure.revision if failure else None,
             retry_in_seconds=max(0.0, failure.retry_at - time.monotonic())
             if failure and failure.retry_at is not None
@@ -655,11 +886,19 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
             if proxy is not None:
                 proxy_status.configuration = proxy.listing.model_copy(deep=True)
             proxies[name] = proxy_status
-        return RuntimeStatus(revision=self.revision, backends=backends, proxies=proxies)
+        return RuntimeStatus(
+            revision=self.revision,
+            backends=backends,
+            proxies=proxies,
+            active_operations=list(self.actions.values()),
+            recent_operations=list(self.recent_actions),
+            event_watermark=self.events.watermark,
+        )
 
     async def run(self) -> None:
         while True:
             self._reconcile()
+            self._publish_resource_events()
             # Wait until the config changes or a proxy or server task is canceled or errors out.
             # Operation completions and resource retry deadlines also wake reconciliation.
             (_, done_units), (_, _) = await self.supervise_until([self._changed])
@@ -679,6 +918,19 @@ class MCOrchestrator(Supervisor, ConfigurationRuntime):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        # A task canceled before its first step never enters its finally block.
+        for operation in tuple(self.actions.values()):
+            failed = operation.fail("Service shutting down")
+            self._action_event(failed)
+            self.recent_actions.append(failed)
+        self.recent_actions = self.recent_actions[-100:]
+        self.actions.clear()
         self._operations.clear()
         self._retry_tasks.clear()
-        await super()._stop(*args)
+        try:
+            await super()._stop(*args)
+        finally:
+            for backend in self.backends.values():
+                backend.control_in_progress = False
+                backend.console.close()
+            self.events.close()

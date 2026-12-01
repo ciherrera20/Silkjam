@@ -5,12 +5,14 @@ import re
 import signal
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mctools import AsyncPINGClient, AsyncRCONClient
 
 from backend.core.backup_manager import MCBackupManager
+from backend.core.events import EventBuffer
 from backend.core.ports import PortProtocol
 from backend.core.status_checker import MCStatusChecker
 from backend.models import (
@@ -20,6 +22,7 @@ from backend.models import (
     Version,
     VoiceChatServerProperties,
 )
+from backend.models.management import LogEvent
 from backend.models.server_state import ServerState
 from backend.supervisor import Supervisor, Timer
 from backend.utils.logger_adapters import PrefixLoggerAdapter
@@ -78,6 +81,9 @@ class MCBackend(Supervisor):
         self.sigint_timeout: int = sigint_timeout
         self.sigterm_timeout: int = sigterm_timeout
         self.log = PrefixLoggerAdapter(logger, {"server": self.name})
+        self.console = EventBuffer()
+        self.control_in_progress = False
+        self.on_status_change: Callable[[], None] = lambda: None
 
         self.properties = ServerProperties.load(self.root / "server.properties")
         self.voicechat_properties: VoiceChatServerProperties | None = None
@@ -144,8 +150,11 @@ class MCBackend(Supervisor):
 
     @online_players.setter
     def online_players(self, value: int) -> None:
+        changed = self._online_players != value
         self._online_players = value
         self._online_player_change.set()
+        if changed:
+            self.on_status_change()
 
     @property
     def max_players(self) -> int:
@@ -164,23 +173,27 @@ class MCBackend(Supervisor):
             configuration = get_configuration()
             if configuration is None or self.retiring:
                 return
-            listing, voice_host = configuration
-            self.backup_manager.properties = listing.backup_properties.model_copy(deep=True)
-            old_timeout = self.listing.sleep_properties.timeout
-            self.listing = listing.model_copy(deep=True)
-            self.voice_host = voice_host
-            self.log.info("Accepted backend configuration update")
-            if old_timeout != listing.sleep_properties.timeout:
-                self.sleep_timer.timeout = (
-                    None if self.online_players else listing.sleep_properties.timeout
-                )
-                if self.sleep_timer.started:
-                    self.sleep_timer.reset()
-                elif self.mcproc_running():
-                    self.start_unit_nowait(self.sleep_timer)
-                self._online_player_change.set()
-                if listing.sleep_properties.timeout is None:
-                    self.start_mcproc()
+            self.apply_configuration(configuration)
+
+    def apply_configuration(self, configuration: BackendConfiguration) -> None:
+        """Install settings synchronously while the caller owns the backup policy boundary."""
+        listing, voice_host = configuration
+        self.backup_manager.properties = listing.backup_properties.model_copy(deep=True)
+        old_timeout = self.listing.sleep_properties.timeout
+        self.listing = listing.model_copy(deep=True)
+        self.voice_host = voice_host
+        self.log.info("Accepted backend configuration update")
+        if old_timeout != listing.sleep_properties.timeout:
+            self.sleep_timer.timeout = (
+                None if self.online_players else listing.sleep_properties.timeout
+            )
+            if self.sleep_timer.started:
+                self.sleep_timer.reset()
+            elif self.mcproc_running():
+                self.start_unit_nowait(self.sleep_timer)
+            self._online_player_change.set()
+            if listing.sleep_properties.timeout is None:
+                self.start_mcproc()
 
     def update_stats(self, stats: dict[str, Any]) -> None:
         self.online_players = stats["players"]["online"]
@@ -191,6 +204,7 @@ class MCBackend(Supervisor):
             )
             self.state.version = version
             self.state.save(self.root)
+            self.on_status_change()
 
     async def _start(self) -> None:
         if hasattr(self, "server_proc") and self.server_proc.returncode is None:
@@ -264,7 +278,7 @@ class MCBackend(Supervisor):
         async with asyncio.TaskGroup() as tg:
             assert self.server_proc.stderr is not None  # We create it with a pipe
             log_stderr_task = tg.create_task(
-                self.log_pipe(self.server_proc.stderr, self.STDERR_LOG_LEVEL)
+                self.log_pipe(self.server_proc.stderr, self.STDERR_LOG_LEVEL, source="stderr")
             )
             wait_until_done_initializing_task = tg.create_task(self.wait_until_done_initializing())
             done, pending = await asyncio.wait(
@@ -283,6 +297,7 @@ class MCBackend(Supervisor):
         # Start process-bound units
         self.start_unit_nowait(self.sleep_timer)
         self.start_unit_nowait(self.status_checker)
+        self.on_status_change()
 
     async def _stop(self, *args: Any) -> None:
         # Stop process-bound tasks, but retain allocated ports until Java exits.
@@ -307,7 +322,7 @@ class MCBackend(Supervisor):
             self.log_pipe(self.server_proc.stdout, self.STDOUT_LOG_LEVEL)
         )
         log_stderr_task = asyncio.create_task(
-            self.log_pipe(self.server_proc.stderr, self.STDERR_LOG_LEVEL)
+            self.log_pipe(self.server_proc.stderr, self.STDERR_LOG_LEVEL, source="stderr")
         )
 
         try:
@@ -400,15 +415,15 @@ class MCBackend(Supervisor):
 
     async def read_stdout_until_done_initializing(self) -> None:
         assert self.server_proc.stdout is not None  # We always create the server process with pipes
-        async for msg in self.server_proc.stdout:
-            self.log.log(self.STDOUT_LOG_LEVEL, msg.decode("utf-8"))
+        async for msg in self.console_lines(self.server_proc.stdout):
+            self.record_console(msg, "stdout", self.STDOUT_LOG_LEVEL)
             if m := self.STARTING_SERVER_REGEX.match(msg):
                 if m.group(1) == str(self.properties.server_port).encode("utf-8"):
                     self.log.debug("Read server starting msg")
                     break
 
-        async for msg in self.server_proc.stdout:
-            self.log.log(self.STDOUT_LOG_LEVEL, msg.decode("utf-8"))
+        async for msg in self.console_lines(self.server_proc.stdout):
+            self.record_console(msg, "stdout", self.STDOUT_LOG_LEVEL)
             if self.DONE_REGEX.match(msg):
                 self.log.debug("Read done msg")
                 break
@@ -444,9 +459,35 @@ class MCBackend(Supervisor):
             raise
         self.log.debug("Server finished initializing")
 
-    async def log_pipe(self, pipe: asyncio.StreamReader, level: int = logging.DEBUG) -> None:
-        async for msg in pipe:
-            self.log.log(level, msg.decode("utf-8", errors="replace").rstrip("\r\n"))
+    def record_console(
+        self,
+        data: bytes,
+        source: Literal["stdout", "stderr"],
+        level: int,
+    ) -> None:
+        """Publish Java output directly, then independently mirror it to container logging."""
+        message = data.decode("utf-8", errors="replace").removesuffix("\n").removesuffix("\r")
+        bounded = message[:8000] + " [truncated]" if len(message) > 8000 else message
+        self.console.publish(
+            LogEvent(
+                timestamp=datetime.now(UTC),
+                resource=f"backend/{self.name}",
+                source=source,
+                message=bounded,
+            )
+        )
+        self.log.log(level, message)
+
+    async def log_pipe(
+        self,
+        pipe: asyncio.StreamReader,
+        level: int = logging.DEBUG,
+        *,
+        source: Literal["stdout", "stderr"] = "stdout",
+    ) -> None:
+        """Drain Java output once into independent console and container-log destinations."""
+        async for msg in self.console_lines(pipe):
+            self.record_console(msg, source, level)
 
     async def request_status_continuously(
         self, interval: float = 60, retry_interval: float = 10, max_retries: int = 3
@@ -474,6 +515,20 @@ class MCBackend(Supervisor):
                 retry_count = 0
                 self.update_stats(stats)
                 await asyncio.sleep(interval)
+
+    async def console_lines(self, pipe: asyncio.StreamReader) -> AsyncGenerator[bytes]:
+        """Drain oversized console lines without failing StreamReader's line limit."""
+        while True:
+            try:
+                line = await pipe.readuntil(b"\n")
+            except asyncio.LimitOverrunError as error:
+                line = await pipe.readexactly(min(error.consumed, 8192))
+                line += b" [truncated chunk]\n"
+            except asyncio.IncompleteReadError as error:
+                line = error.partial
+            if not line:
+                return
+            yield line
 
     @asynccontextmanager
     async def aping_client_factory(self) -> AsyncGenerator[AsyncPINGClient]:
@@ -573,7 +628,13 @@ class MCBackend(Supervisor):
                 assert self.server_proc.stdout is not None
                 assert self.server_proc.stderr is not None
                 proc_tg.create_task(self.log_pipe(self.server_proc.stdout, self.STDOUT_LOG_LEVEL))
-                proc_tg.create_task(self.log_pipe(self.server_proc.stderr, self.STDERR_LOG_LEVEL))
+                proc_tg.create_task(
+                    self.log_pipe(
+                        self.server_proc.stderr,
+                        self.STDERR_LOG_LEVEL,
+                        source="stderr",
+                    )
+                )
             self.log.debug("Server process (pid %s) stopped communication", self.server_proc.pid)
             supervise_task.cancel()
 
@@ -596,10 +657,10 @@ class MCBackend(Supervisor):
         return stopping
 
     async def mcproc_done_starting(self) -> bool:
-        if self.retiring:
+        if self.retiring or self.control_in_progress:
             return False
         await self.supervisor.done_stopping(self)
-        if self.retiring or not self.supervisor.start_unit_nowait(self):
+        if self.retiring or self.control_in_progress or not self.supervisor.start_unit_nowait(self):
             return False
         return await self.supervisor.done_starting(self)
 
@@ -610,7 +671,7 @@ class MCBackend(Supervisor):
         return self.supervisor.is_stopped(self) is True and self.supervisor.stop_error(self) is None
 
     def start_mcproc(self) -> None:
-        if not self.retiring:
+        if not self.retiring and not self.control_in_progress:
             self.supervisor.start_unit_nowait(self)
 
     def stop_mcproc(self) -> None:
