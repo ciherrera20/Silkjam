@@ -168,6 +168,30 @@ List archives with `GET /api/v1/backends/{name}/backups`, then download one usin
 gameplay ticks/seconds, and size. Configured disabled backends remain readable.
 All management routes require the same loopback/SSH isolation described above.
 
+## Development control panel
+
+A separate localhost-only NiceGUI client can exercise the management API:
+
+```bash
+uv run --group dev-ui python -m tools.dev_panel --api-url http://127.0.0.1:8500
+```
+
+Open `http://127.0.0.1:8080` (use `--port` to change it). For a remote service,
+SSH-forward its API port first; run the panel locally. NiceGUI dependencies are
+optional and are not installed in production. Do not expose this unauthenticated
+panel outside loopback: it can control whichever API you configure.
+
+The panel provides resource controls, live Java stdout/stderr with literal filters,
+backup downloads, and a JSON configuration editor. Preview the exact draft before
+saving; revision conflicts preserve the draft. Loading accepted JSON explicitly
+replaces it. Disk preview/reload are separate controls. Stop remains one-shot, not
+a persistent disable. Reconnecting/gap notices indicate stale or missing history;
+archived logs, RCON, file management, and auth are not implemented.
+
+Run panel checks with `uv run --group dev-ui pytest test/test_dev_panel.py` and
+`uv run --group dev-ui mypy app/backend tools/dev_panel`. Java logs remain mirrored
+to container output for now, until the frontend console is in regular use.
+
 ## Production deployment
 
 Set `DOMAIN` to a public DNS name pointing at the host, use persistent volumes,

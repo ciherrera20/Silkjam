@@ -21,13 +21,17 @@ dev = [
     "rich-argparse",
     "aioconsole>=0.8.2",
 ]
+dev-ui = [
+    "httpx-sse>=0.4.3",
+    "nicegui>=3.19.0",
+]
 
 [tool.ruff]
 target-version = "py314"
 line-length = 100
 
 [tool.pytest.ini_options]
-pythonpath = ["app"]
+pythonpath = ["app", "."]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
