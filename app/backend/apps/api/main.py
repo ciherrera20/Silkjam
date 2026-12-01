@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import Response
 
+from backend.apps.api.management import management_router
 from backend.core.configuration import (
     ConfigurationConflict,
     ConfigurationCoordinator,
@@ -94,6 +95,7 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         """Run reconciliation alongside HTTP serving and drain resources at shutdown."""
         async with MCOrchestrator(data_root) as orch:
+            app.state.orchestrator = orch
             # Validate startup input before TaskGroup wraps failures in an ExceptionGroup.
             async with ConfigurationCoordinator(data_root / "config.json", orch) as coordinator:
                 app.state.coordinator = coordinator
@@ -126,7 +128,8 @@ def create_app(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         """Reject browser mutations from origins outside the configured allowlist."""
-        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        streaming = request.url.path == "/api/v1/events" or request.url.path.endswith("/logs")
+        if streaming or request.method not in {"GET", "HEAD", "OPTIONS"}:
             origin = request.headers.get("origin")
             if origin is not None and (origin == "null" or origin not in origins):
                 return JSONResponse({"detail": "Untrusted request origin"}, status_code=403)
@@ -235,6 +238,7 @@ def create_app(
         raise HTTPException(403)
 
     app.include_router(v1_router)
+    app.include_router(management_router(data_root))
     return app
 
 

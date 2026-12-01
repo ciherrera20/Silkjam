@@ -6,20 +6,10 @@ from typing import Literal
 from pydantic import BaseModel
 
 from backend.models.config import Config
+from backend.models.management import CompletedOperation, InProgressOperation
 from backend.models.proxy_listing import ProxyListing
+from backend.models.resource_state import ResourceState as ResourceState
 from backend.models.server_listing import ServerListing, Version
-
-type ResourceState = Literal[
-    "pending",
-    "disabled",
-    "retiring",
-    "reconciling",
-    "blocked",
-    "failed",
-    "ready",
-    "sleeping",
-    "starting",
-]
 
 
 class ConfigChange(BaseModel):
@@ -78,6 +68,9 @@ class RuntimeStatus:
     revision: str
     backends: dict[str, BackendResourceStatus] = field(default_factory=dict)
     proxies: dict[str, ProxyResourceStatus] = field(default_factory=dict)
+    active_operations: list[InProgressOperation] = field(default_factory=list)
+    recent_operations: list[CompletedOperation] = field(default_factory=list)
+    event_watermark: str = ""
 
 
 @dataclass(kw_only=True)

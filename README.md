@@ -144,6 +144,30 @@ For browser access through a custom hostname or SSH forwarding port, update both
 `MANAGEMENT_ALLOWED_HOSTS` and `MANAGEMENT_ALLOWED_ORIGINS` (full scheme, host,
 and port). These allowlists do not change network binding.
 
+## Management controls and streams
+
+One-shot `POST /api/v1/backends/{name}/start`, `/stop`, and `/restart` actions
+return 202 with an operation ID. Proxies support `POST /api/v1/proxies/{name}/restart`
+only. Stop does not prevent a later automatic wakeup; use configuration
+`enabled: false` for lasting shutdown. Restarts disconnect players.
+
+Follow `/api/v1/events` for management progress; `/config/status` includes active
+operations, bounded recent results, and `runtime.event_watermark` for snapshot/replay
+coordination. EventSource reconnects use `Last-Event-ID`; a `gap` requires refreshing
+status. Streams and operation history are in-memory, not durable audit logs.
+
+`GET /api/v1/backends/{name}/logs?tail=200&q=error` replays recent matching console
+Java stdout/stderr lines and follows live output over SSE, without Silkjam prefixes
+or lifecycle messages. `q` is a case-insensitive literal substring,
+not regex; unmatched stack-trace lines are omitted. Change filters with a fresh
+subscription. Console history survives Java restarts but not Silkjam restarts;
+archived Minecraft logs are not included.
+
+List archives with `GET /api/v1/backends/{name}/backups`, then download one using
+`GET /api/v1/backends/{name}/backups/{filename}`. Listings include UTC creation time,
+gameplay ticks/seconds, and size. Configured disabled backends remain readable.
+All management routes require the same loopback/SSH isolation described above.
+
 ## Production deployment
 
 Set `DOMAIN` to a public DNS name pointing at the host, use persistent volumes,

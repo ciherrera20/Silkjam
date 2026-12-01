@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import re
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
@@ -10,6 +9,7 @@ from pathlib import Path
 import nbtlib
 from mctools import AsyncRCONClient
 
+from backend.core.backup_access import BACKUP_REGEX, parse_backup_name
 from backend.models import (
     BackupClock,
     BackupProperties,
@@ -39,7 +39,7 @@ class Backup:
 class MCBackupManager(BaseUnit):
     """Coordinate safe offline and best-effort live backups for one backend."""
 
-    BACKUP_REGEX = re.compile(r"world_(?P<created_at>\d+)_(?P<game_ticks>\d+)\.tar\.gz")
+    BACKUP_REGEX = BACKUP_REGEX
     CHECK_INTERVAL = 60
     FAILURE_BACKOFF_INITIAL = 60
     FAILURE_BACKOFF_MAX = 3600
@@ -71,6 +71,18 @@ class MCBackupManager(BaseUnit):
         self._policy_lock = asyncio.Lock()
         self._next_attempt = 0.0
         self._failure_backoff = self.FAILURE_BACKOFF_INITIAL
+        self.failure_count = 0
+
+    @property
+    def busy(self) -> bool:
+        """Report archive/restart ownership before accepting a conflicting manual action."""
+        return self._policy_lock.locked() or self._lock.locked()
+
+    @asynccontextmanager
+    async def lifecycle_action(self) -> AsyncGenerator[None]:
+        """Exclude policy changes/restarts while allowing shutdown's offline archive check."""
+        async with self._policy_lock:
+            yield
 
     async def _start(self) -> None:
         self.backup_root.mkdir(parents=True, exist_ok=True)
@@ -105,12 +117,12 @@ class MCBackupManager(BaseUnit):
                 self.log.warning("Removing partial backup %s", path.name)
                 path.unlink(missing_ok=True)
                 continue
-            if match := self.BACKUP_REGEX.fullmatch(path.name):
+            if parsed := parse_backup_name(path.name):
                 backups.append(
                     Backup(
                         path,
-                        int(match.group("created_at")),
-                        int(match.group("game_ticks")),
+                        parsed[0],
+                        parsed[1],
                     )
                 )
         return backups
@@ -320,6 +332,7 @@ class MCBackupManager(BaseUnit):
                     if restart_properties is not None:
                         await self.restart_for_backup(restart_properties)
         except Exception as err:
+            self.failure_count += 1
             self.log.exception("Backup check failed: %s", err)
             self._next_attempt = time.monotonic() + self._failure_backoff
             self._failure_backoff = min(self._failure_backoff * 2, self.FAILURE_BACKOFF_MAX)
