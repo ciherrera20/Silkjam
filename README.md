@@ -107,6 +107,11 @@ API documentation is at `http://localhost:8500/api/docs`. Endpoints:
 | `POST /api/v1/config/reload` | Accept the current disk file without rewriting; optional `If-Match` revision. |
 | `PUT /api/v1/config` | Submit a complete JSON configuration; required `If-Match` revision. Persist atomically before applying. |
 
+Status `pending_changes` lists outstanding work, including settings awaiting the
+next server start; completed changes disappear. Resource health remains under
+`runtime`. `unapplied_file_changes` detects exact file-byte changes, including
+whitespace, since the last accepted load or save.
+
 For manual edits:
 
 ```bash

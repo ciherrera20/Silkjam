@@ -16,9 +16,10 @@ def make_app(root: Path):
 
 
 def read_accepted(client: TestClient) -> dict:
-    """Assert configuration acceptance independently of resource readiness."""
+    """Read live configuration status without a historical acceptance response."""
     status = client.get("/api/v1/config/status").json()
-    assert status["acceptance"]["state"] == "accepted", status
+    assert "acceptance" not in status, status
+    assert "pending_changes" in status, status
     return status
 
 

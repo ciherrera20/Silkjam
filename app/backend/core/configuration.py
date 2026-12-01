@@ -188,17 +188,43 @@ class ConfigurationCoordinator(AbstractAsyncContextManager["ConfigurationCoordin
         return status.model_copy(deep=True)
 
     def status(self) -> ConfigurationStatus:
-        """Report acceptance, disk divergence, and independent resource health."""
+        """Report live pending changes, disk divergence, and independent resource health."""
         try:
             changed = fingerprint(self.path.read_bytes()) != self.accepted_fingerprint
             file_error = False
         except OSError:
             changed = True
             file_error = True
+        runtime = self.runtime.configuration_status()
+        pending = [
+            change.model_copy(deep=True)
+            for change in self.runtime.plan_config(self._config.model_copy(deep=True))
+        ]
+        resources = {change.resource for change in pending}
+        for kind, statuses in (("backend", runtime.backends), ("proxy", runtime.proxies)):
+            for name, status in statuses.items():
+                resource = f"{kind}/{name}"
+                if status.operation_revision is not None and resource not in resources:
+                    pending.append(
+                        ConfigChange(
+                            resource=resource,
+                            action="remove" if status.retiring else "update",
+                            details="Wait for in-progress configuration work to finish",
+                        )
+                    )
+        for name, backend in runtime.backends.items():
+            if backend.pending_restart and not backend.retiring:
+                pending.append(
+                    ConfigChange(
+                        resource=f"backend/{name}",
+                        action="restart",
+                        details="JVM flags or voice host await the next server start",
+                    )
+                )
         return ConfigurationStatus(
             revision=self.revision,
-            acceptance=self.acceptance.model_copy(deep=True) if self.acceptance else None,
+            pending_changes=pending,
             unapplied_file_changes=changed,
             file_read_failed=file_error,
-            runtime=self.runtime.configuration_status(),
+            runtime=runtime,
         )

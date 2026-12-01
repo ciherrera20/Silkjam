@@ -46,6 +46,42 @@ class Runtime:
         )
 
 
+def test_status_reports_live_pending_changes(tmp_path: Path) -> None:
+    """Drop completed changes but retain in-flight work and next-start settings."""
+    async def scenario() -> None:
+        """Simulate convergence independently from the historical acceptance response."""
+        runtime = Runtime()
+        async with ConfigurationCoordinator(tmp_path / "config.json", runtime) as coordinator:
+            assert coordinator.status().pending_changes
+            revision = coordinator.revision
+            snapshot = RuntimeStatus(
+                revision=revision,
+                backends={
+                    "test": BackendResourceStatus(
+                        state="reconciling",
+                        desired_revision=revision,
+                        operation_revision=revision,
+                    )
+                },
+            )
+            with (
+                patch.object(runtime, "plan_config", return_value=[]),
+                patch.object(runtime, "configuration_status", return_value=snapshot),
+            ):
+                assert coordinator.status().pending_changes[0].action == "update"
+                backend = snapshot.backends["test"]
+                backend.operation_revision = None
+                backend.state = "ready"
+                backend.pending_restart = True
+                assert coordinator.status().pending_changes[0].action == "restart"
+                backend.pending_restart = False
+                assert coordinator.status().pending_changes == []
+                assert coordinator.acceptance is not None
+                assert coordinator.acceptance.changes
+
+    asyncio.run(scenario())
+
+
 def test_reload_and_preview_never_rewrite(tmp_path: Path) -> None:
     """Preserve disk bytes during initial loading, previews, and invalid reloads."""
 
@@ -120,8 +156,8 @@ def test_acceptance_does_not_wait_for_or_retry_resource_health(tmp_path: Path) -
             snapshot = coordinator.status()
             assert is_dataclass(snapshot)
             assert is_dataclass(snapshot.runtime)
-            assert snapshot.acceptance is not None
-            snapshot.acceptance.changes.clear()
+            snapshot.pending_changes.clear()
+            assert coordinator.status().pending_changes
             assert coordinator.acceptance is not None
             assert coordinator.acceptance.changes
             assert runtime.desired is not None

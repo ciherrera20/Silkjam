@@ -82,10 +82,10 @@ class RuntimeStatus:
 
 @dataclass(kw_only=True)
 class ConfigurationStatus:
-    """Report acceptance and disk divergence separately from resource health."""
+    """Report outstanding configuration work, disk divergence, and resource health."""
 
     revision: str
-    acceptance: ConfigurationAcceptance | None
+    pending_changes: list[ConfigChange]
     unapplied_file_changes: bool
     file_read_failed: bool
     runtime: RuntimeStatus
