@@ -12,6 +12,18 @@ from backend.models.resource_state import ResourceState
 type Action = Literal["start", "stop", "restart"]
 
 
+class RconRequest(BaseModel):
+    """Accept a single bounded Minecraft console command."""
+
+    command: str = Field(min_length=1, max_length=2048, pattern=r"^[^\x00\r\n]+$")
+
+
+class RconResult(BaseModel):
+    """Return Minecraft's console response as plain text."""
+
+    output: str
+
+
 @dataclass(frozen=True)
 class BackendCommand:
     """Request a valid one-shot action on a backend."""
