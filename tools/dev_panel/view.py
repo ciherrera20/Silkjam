@@ -93,6 +93,14 @@ class PanelView:
                 }}""",
                 )
                 ui.label("Raw Java output. Scroll up to pause; drag the bottom edge to resize.")
+                with ui.row().classes("w-full items-center"):
+                    self.command_input = ui.input("RCON command").classes("grow")
+                    self.command_input.props("maxlength=2048")
+                    self.command_button = ui.button("Run command", on_click=self.execute_command)
+                ui.label(
+                    "Commands run as the server console. Avoid save/stop commands during backups."
+                )
+                self.command_output = ui.label().classes("whitespace-pre-wrap font-mono")
                 ui.button("Refresh backups", on_click=self.load_backups)
                 self.archive_list = ui.column().classes("w-full")
             with ui.tab_panel(configuration):
@@ -320,6 +328,23 @@ class PanelView:
             f"getHtmlElement({self.console_frame.id}).style.removeProperty('height')",
         )
         self.expand_button.set_text("Collapse logs" if self.console_expanded else "Expand logs")
+
+    async def execute_command(self) -> None:
+        """Execute against the selected backend and display its reply as literal text."""
+        name = self.backend.value
+        command = str(self.command_input.value or "").strip()
+        if not isinstance(name, str) or not command or not self.command_button.enabled:
+            return
+        self.command_button.disable()
+        self.command_output.set_text(f"{name}: running command…")
+        try:
+            result = await self.require_api().execute_command(name, command)
+            self.command_output.set_text(f"{name}: {result.output or '(no output)'}")
+        except Exception as error:
+            self.command_output.set_text(f"{name}: command response unavailable")
+            self.show_error(error)
+        finally:
+            self.command_button.enable()
 
     async def load_backups(self) -> None:
         """Refresh archive metadata and expose fixed-path, streamed download links."""

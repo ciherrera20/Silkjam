@@ -15,6 +15,7 @@ from backend.models.configuration_views import (
 from backend.models.management import (
     BackupListing,
     ManagementOperation,
+    RconResult,
     ResourceCommand,
     StreamEvent,
 )
@@ -152,6 +153,14 @@ class PanelClient:
         )
         await self.check(response)
         return OPERATION.validate_json(response.content)
+
+    async def execute_command(self, name: str, command: str) -> RconResult:
+        """Send a one-shot command without retrying potentially mutating requests."""
+        response = await self.http.post(
+            f"/api/v1/backends/{quote(name, safe='')}/rcon/command", json={"command": command}
+        )
+        await self.check(response)
+        return RconResult.model_validate_json(response.content)
 
     async def backups(self, name: str) -> list[BackupListing]:
         """List retained archives without enabling the backend."""

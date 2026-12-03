@@ -1,5 +1,7 @@
 """Management routes for one-shot controls, separate SSE streams, and read-only backups."""
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, cast
@@ -18,7 +20,11 @@ from backend.models.management import (
     BackupListing,
     ManagementOperation,
     ProxyRestart,
+    RconRequest,
+    RconResult,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def get_orchestrator(request: Request) -> MCOrchestrator:
@@ -65,6 +71,33 @@ def require_backend(runtime: MCOrchestrator, name: str) -> None:
 def management_router(root: Path) -> APIRouter:
     """Build routes sharing existing management access safeguards and runtime ownership."""
     router = APIRouter(prefix="/api/v1", tags=["management"])
+
+    @router.post("/backends/{name}/rcon/command")
+    async def execute_command(name: str, body: RconRequest, runtime: Runtime) -> RconResult:
+        """Execute one command on an already-running backend without waking it."""
+        require_backend(runtime, name)
+        backend = runtime.backends.get(name)
+        if (
+            not runtime.config.server_listing[name].enabled
+            or backend is None
+            or backend.retiring
+            or not backend.mcproc_running()
+        ):
+            raise HTTPException(409, "Backend is not running")
+        command = body.command.strip().removeprefix("/").strip()
+        if not command:
+            raise HTTPException(422, "Command must not be blank")
+        try:
+            async with asyncio.timeout(10), backend.arcon_client_factory() as client:
+                output = await client.command(command)
+        except TimeoutError as error:
+            raise HTTPException(504, "RCON timed out; the command may have executed") from error
+        except Exception as error:
+            logger.warning("RCON request failed for backend %s (%s)", name, type(error).__name__)
+            raise HTTPException(
+                502, "RCON request failed; the command may have executed"
+            ) from error
+        return RconResult(output=output)
 
     @router.post("/backends/{name}/{action}", status_code=202)
     async def backend_action(name: str, action: Action, runtime: Runtime) -> ManagementOperation:
